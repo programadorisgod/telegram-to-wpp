@@ -16,6 +16,7 @@ type IncomingMediaHandler = (
   fileName?: string,
   isSticker?: boolean,
   replyTo?: ReplyInfo,
+  messageId?: number,
 ) => void;
 
 // ── Telegram entity → HTML conversion ────────────
@@ -151,12 +152,16 @@ export class TelegramClient {
     this.bot = new Telegraf(config.botToken);
   }
 
-  setOnMessageCallback(callback: (text: string, fromName: string, replyTo?: ReplyInfo) => void): void {
+  setOnMessageCallback(callback: (text: string, fromName: string, replyTo?: ReplyInfo, messageId?: number) => void): void {
     this.config.onMessage = callback;
   }
 
   setOnMediaCallback(callback: IncomingMediaHandler): void {
     this.incomingMediaHandler = callback;
+  }
+
+  setOnReactionCallback(callback: (messageId: number, emoji: string, fromName: string) => void): void {
+    this.config.onReaction = callback;
   }
 
   start(): void {
@@ -167,6 +172,7 @@ export class TelegramClient {
       if (ctx.botInfo && ctx.from.id === ctx.botInfo.id) return;
 
       const fromName = ctx.from.first_name || ctx.from.username || "Unknown";
+      const messageId = ctx.message.message_id;
 
       // ── Convert caption with entities when present ──
       const msgCtx = ctx.message as any;
@@ -217,6 +223,7 @@ export class TelegramClient {
             undefined,
             undefined,
             replyTo,
+            messageId,
           );
           return;
         }
@@ -232,6 +239,7 @@ export class TelegramClient {
           undefined,
           undefined,
           replyTo,
+          messageId,
         );
         return;
       }
@@ -247,6 +255,7 @@ export class TelegramClient {
           undefined,
           undefined,
           replyTo,
+          messageId,
         );
         return;
       }
@@ -261,6 +270,7 @@ export class TelegramClient {
           undefined,
           undefined,
           replyTo,
+          messageId,
         );
         return;
       }
@@ -279,6 +289,7 @@ export class TelegramClient {
             undefined,
             true,
             replyTo,
+            messageId,
           );
           return;
         }
@@ -287,7 +298,7 @@ export class TelegramClient {
         if (sticker.is_animated) {
           console.warn("[TG] Animated sticker from", fromName, "— not supported, sending notification");
           if (this.config.onMessage) {
-            this.config.onMessage("🎨 sent an animated sticker (not supported)", fromName, undefined);
+            this.config.onMessage("🎨 sent an animated sticker (not supported)", fromName, undefined, messageId);
           }
           return;
         }
@@ -301,6 +312,7 @@ export class TelegramClient {
           undefined,
           true,
           replyTo,
+          messageId,
         );
         return;
       }
@@ -315,6 +327,7 @@ export class TelegramClient {
           undefined,
           undefined,
           replyTo,
+          messageId,
         );
         return;
       }
@@ -330,6 +343,7 @@ export class TelegramClient {
           undefined,
           undefined,
           replyTo,
+          messageId,
         );
         return;
       }
@@ -347,6 +361,7 @@ export class TelegramClient {
           fileName,
           undefined,
           replyTo,
+          messageId,
         );
         return;
       }
@@ -367,11 +382,34 @@ export class TelegramClient {
       const htmlText = entitiesToHtml(text, entities);
 
       if (this.config.onMessage) {
-        this.config.onMessage(htmlText, fromName, replyTo);
+        this.config.onMessage(htmlText, fromName, replyTo, messageId);
       }
     });
 
-    this.bot.launch();
+    this.bot.on("message_reaction", async (ctx) => {
+      try {
+        if (!ctx.chat || ctx.chat.id !== this.config.groupId) return;
+        if (ctx.messageReaction.user?.is_bot) return;
+
+        const messageId = ctx.messageReaction.message_id;
+        const newReactions = ctx.messageReaction.new_reaction || [];
+        const emojiReaction = newReactions.find((r: any) => r.type === "emoji");
+        const emoji = emojiReaction && "emoji" in emojiReaction ? (emojiReaction as any).emoji : "";
+        const fromName = ctx.messageReaction.user?.first_name || "Telegram User";
+
+        console.log(`[TG REACTION] msg=${messageId} emoji="${emoji}" from="${fromName}"`);
+
+        if (this.config.onReaction) {
+          this.config.onReaction(messageId, emoji, fromName);
+        }
+      } catch (err) {
+        console.error("[TG REACTION] Error processing update:", err);
+      }
+    });
+
+    this.bot.launch({
+      allowedUpdates: ["message", "edited_message", "message_reaction"],
+    });
   }
 
   private async handleIncomingFile(
@@ -382,6 +420,7 @@ export class TelegramClient {
     fileName?: string,
     isSticker?: boolean,
     replyTo?: ReplyInfo,
+    messageId?: number,
   ): Promise<void> {
     try {
       const link = await this.bot.telegram.getFileLink(fileId);
@@ -390,7 +429,7 @@ export class TelegramClient {
       const base64 = buffer.toString("base64");
 
       if (this.incomingMediaHandler) {
-        await this.incomingMediaHandler(base64, mimetype, caption, fromName, fileName, isSticker, replyTo);
+        await this.incomingMediaHandler(base64, mimetype, caption, fromName, fileName, isSticker, replyTo, messageId);
       }
     } catch (err) {
       console.error("[TG MEDIA] Error downloading incoming media:", err);
@@ -401,15 +440,17 @@ export class TelegramClient {
     this.bot.stop();
   }
 
-  async sendMessage(text: string, chatId?: number): Promise<void> {
+  async sendMessage(text: string, chatId?: number): Promise<number | null> {
     try {
-      await this.bot.telegram.sendMessage(
+      const res = await this.bot.telegram.sendMessage(
         chatId ?? this.config.groupId,
         text,
         { parse_mode: "HTML" },
       );
+      return res.message_id;
     } catch (err) {
       console.error("[TG SEND] Error sending message:", err);
+      return null;
     }
   }
 
@@ -417,16 +458,18 @@ export class TelegramClient {
     chatId: number,
     base64: string,
     caption?: string,
-  ): Promise<void> {
+  ): Promise<number | null> {
     try {
       const buffer = Buffer.from(base64, "base64");
-      await this.bot.telegram.sendPhoto(
+      const res = await this.bot.telegram.sendPhoto(
         chatId,
         { source: buffer },
         caption ? { caption, parse_mode: "HTML" } : undefined,
       );
+      return res.message_id;
     } catch (err) {
       console.error("[TG SEND] Error sending photo:", err);
+      return null;
     }
   }
 
@@ -434,14 +477,15 @@ export class TelegramClient {
     chatId: number,
     base64: string,
     caption?: string,
-  ): Promise<void> {
+  ): Promise<number | null> {
     const buffer = Buffer.from(base64, "base64");
     try {
-      await this.bot.telegram.sendAudio(
+      const res = await this.bot.telegram.sendAudio(
         chatId,
         { source: buffer, filename: "audio.ogg" },
         caption ? { caption, parse_mode: "HTML" } : undefined,
       );
+      return res.message_id;
     } catch (err) {
       console.error("[TG SEND] Error sending audio:", err);
       throw new Error(`Telegram sendAudio failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -452,14 +496,15 @@ export class TelegramClient {
     chatId: number,
     base64: string,
     duration?: number,
-  ): Promise<void> {
+  ): Promise<number | null> {
     const buffer = Buffer.from(base64, "base64");
     try {
-      await this.bot.telegram.sendVoice(
+      const res = await this.bot.telegram.sendVoice(
         chatId,
         { source: buffer, filename: "voice.opus" },
         duration ? { duration } : undefined,
       );
+      return res.message_id;
     } catch (err) {
       console.error("[TG SEND] Error sending voice:", err);
       throw new Error(`Telegram sendVoice failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -470,28 +515,32 @@ export class TelegramClient {
     chatId: number,
     base64: string,
     caption?: string,
-  ): Promise<void> {
+  ): Promise<number | null> {
     try {
       const buffer = Buffer.from(base64, "base64");
-      await this.bot.telegram.sendVideo(
+      const res = await this.bot.telegram.sendVideo(
         chatId,
         { source: buffer },
         caption ? { caption, parse_mode: "HTML" } : undefined,
       );
+      return res.message_id;
     } catch (err) {
       console.error("[TG SEND] Error sending video:", err);
+      return null;
     }
   }
 
-  async sendSticker(chatId: number, base64: string): Promise<void> {
+  async sendSticker(chatId: number, base64: string): Promise<number | null> {
     try {
       const buffer = Buffer.from(base64, "base64");
-      await this.bot.telegram.sendSticker(
+      const res = await this.bot.telegram.sendSticker(
         chatId,
         { source: buffer, filename: "sticker.webp" },
       );
+      return res.message_id;
     } catch (err) {
       console.error("[TG SEND] Error sending sticker:", err);
+      return null;
     }
   }
 
@@ -500,16 +549,33 @@ export class TelegramClient {
     base64: string,
     caption?: string,
     fileName?: string,
-  ): Promise<void> {
+  ): Promise<number | null> {
     try {
       const buffer = Buffer.from(base64, "base64");
-      await this.bot.telegram.sendDocument(
+      const res = await this.bot.telegram.sendDocument(
         chatId,
         { source: buffer, filename: fileName },
         caption ? { caption, parse_mode: "HTML" } : undefined,
       );
+      return res.message_id;
     } catch (err) {
       console.error("[TG SEND] Error sending document:", err);
+      return null;
+    }
+  }
+
+  async setMessageReaction(
+    chatId: number,
+    messageId: number,
+    emoji: string,
+  ): Promise<boolean> {
+    try {
+      const reaction = emoji ? [{ type: "emoji" as const, emoji }] : [];
+      await this.bot.telegram.setMessageReaction(chatId, messageId, reaction as any);
+      return true;
+    } catch (err) {
+      console.error(`[TG REACTION] Error setting reaction "${emoji}" on msg ${messageId}:`, err);
+      return false;
     }
   }
 }

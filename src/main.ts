@@ -1,3 +1,6 @@
+import dns from 'node:dns';
+dns.setDefaultResultOrder('ipv4first');
+
 import express from 'express';
 import { WahaClient, WhatsAppService } from "@task-bot/whatsapp-core";
 import { TelegramClient, BridgeTelegramService, ReplyInfo } from "@task-bot/telegram-core";
@@ -84,9 +87,9 @@ class App {
 
       // ── Set TG → WPP message forwarding ─────────────────────
       this.telegramClient.setOnMessageCallback(
-        async (text: string, fromName: string, replyTo?: ReplyInfo) => {
+        async (text: string, fromName: string, replyTo?: ReplyInfo, messageId?: number) => {
           try {
-            await this.telegramBridgeService!.sendToWhatsApp(text, fromName, replyTo);
+            await this.telegramBridgeService!.sendToWhatsApp(text, fromName, replyTo, messageId);
           } catch (err) {
             logger.error({ fromName, err }, "Error forwarding text TG→WPP");
           }
@@ -95,13 +98,24 @@ class App {
 
       // ── Set TG → WPP media forwarding ────────────────────────
       this.telegramClient.setOnMediaCallback(
-        async (base64: string, mimetype: string, caption: string | undefined, fromName: string, fileName?: string, isSticker?: boolean, replyTo?: ReplyInfo) => {
+        async (base64: string, mimetype: string, caption: string | undefined, fromName: string, fileName?: string, isSticker?: boolean, replyTo?: ReplyInfo, messageId?: number) => {
           try {
             await this.telegramBridgeService!.sendMediaToWhatsApp(
-              base64, mimetype, caption, fromName, fileName, isSticker, replyTo,
+              base64, mimetype, caption, fromName, fileName, isSticker, replyTo, messageId,
             );
           } catch (err) {
             logger.error({ fromName, mimetype, err }, "Error forwarding media TG→WPP");
+          }
+        },
+      );
+
+      // ── Set TG → WPP reaction forwarding ─────────────────────
+      this.telegramClient.setOnReactionCallback(
+        async (messageId: number, emoji: string, fromName: string) => {
+          try {
+            await this.telegramBridgeService!.handleTelegramReaction(messageId, emoji, fromName);
+          } catch (err) {
+            logger.error({ messageId, emoji, err }, "Error forwarding reaction TG→WPP");
           }
         },
       );
@@ -119,7 +133,7 @@ class App {
           if (this.telegramBridgeService?.isActive(sender)) {
             this.stateMachine.setState(sender, { context: "bridge::active", data: {} });
             await this.telegramBridgeService.sendMediaToTelegram(
-              sender, base64, mimetype, caption, fileName, isSticker, replyContext, durationSeconds,
+              sender, base64, mimetype, caption, fileName, isSticker, replyContext, durationSeconds, messageId,
             );
             logger.info({ sender, mimetype }, "Media sent to Telegram OK");
             if (messageId) {
@@ -148,6 +162,19 @@ class App {
           } catch (sendErr) {
             console.error("[MEDIA_ERROR] Failed to send error notification:", sendErr);
           }
+        }
+      },
+    );
+
+    // ── Universal incoming WPP reaction handler ──────────────
+    this.wahaClient.setOnReactionCallback(
+      async (messageId: string, emoji: string, sender: string) => {
+        try {
+          if (this.telegramBridgeService?.isActive(sender)) {
+            await this.telegramBridgeService.handleWhatsAppReaction(messageId, emoji, sender);
+          }
+        } catch (err) {
+          logger.error({ messageId, emoji, sender, err }, "Error forwarding reaction WPP→TG");
         }
       },
     );

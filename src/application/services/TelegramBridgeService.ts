@@ -4,19 +4,23 @@ import { getUserName } from "../../infrastructure/config/userMapping.js";
 import { env } from "../../infrastructure/config/env.js";
 import { htmlToWppMarkdown, wppMarkdownToHtml } from "./MarkdownConverter.js";
 import type { ConversationStateMachine } from "../../interface/whatsapp/ConversationStateMachine.js";
+import { BridgeMessageTracker } from "./BridgeMessageTracker.js";
 
 export class TelegramBridgeService {
   /** sender → last activity timestamp */
   private activeSessions: Map<string, number> = new Map();
   private readonly sessionTtlMs: number;
+  private tracker: BridgeMessageTracker;
 
   constructor(
     private whatsappService: IWhatsAppService,
     private telegramService: ITelegramService,
     private groupId: number,
     private stateMachine?: ConversationStateMachine,
+    tracker?: BridgeMessageTracker,
   ) {
     this.sessionTtlMs = env.TTL_CACHE_SESSIONS; // 15 min default
+    this.tracker = tracker ?? new BridgeMessageTracker();
   }
 
   private escapeHtml(text: string): string {
@@ -76,9 +80,9 @@ export class TelegramBridgeService {
     sender: string,
     text: string,
     replyTo?: { text: string; from?: string },
-  ): Promise<void> {
+  ): Promise<string[]> {
     const sessions = this.getVerifiedActiveSessions().filter((s) => s !== sender);
-    if (sessions.length === 0) return;
+    if (sessions.length === 0) return [];
 
     const userName = getUserName(sender);
     const convertedText = htmlToWppMarkdown(
@@ -103,11 +107,10 @@ export class TelegramBridgeService {
     }
 
     console.log(`[BRIDGE ECHO] broadcasting to ${sessions.join(", ")}`);
-    await Promise.all(
-      sessions.map((s) =>
-        this.whatsappService.sendMessage(s, msg).then(() => {}),
-      ),
+    const results = await Promise.all(
+      sessions.map((s) => this.whatsappService.sendMessage(s, msg)),
     );
+    return results.filter((id): id is string => Boolean(id));
   }
 
   /** Remove sessions that have been inactive for longer than TTL */
@@ -224,7 +227,8 @@ export class TelegramBridgeService {
     sender: string,
     text: string,
     replyTo?: { text: string; from?: string },
-  ): Promise<void> {
+    wppMessageId?: string,
+  ): Promise<number | null> {
     this.touchSession(sender);
     const userName = this.escapeHtml(getUserName(sender));
     const convertedText = wppMarkdownToHtml(this.escapeHtml(text));
@@ -243,16 +247,24 @@ export class TelegramBridgeService {
     } else {
       msg = `<b>${userName}:</b> ${convertedText}`;
     }
-    await this.telegramService.sendMessage(msg, this.groupId);
+    const tgMsgId = await this.telegramService.sendMessage(msg, this.groupId);
 
     // ── Echo to the other active bridge users ─────────────────
-    await this.broadcastEcho(sender, text, replyTo);
+    const echoIds = await this.broadcastEcho(sender, text, replyTo);
+
+    if (tgMsgId) {
+      const allWppIds = [...(wppMessageId ? [wppMessageId] : []), ...echoIds];
+      this.tracker.track(tgMsgId, allWppIds);
+    }
+
+    return tgMsgId;
   }
 
   async sendToWhatsApp(
     text: string,
     fromName: string,
     replyTo?: { text: string; fromName: string; isFromBot?: boolean },
+    tgMessageId?: number,
   ): Promise<void> {
     const sessions = this.getVerifiedActiveSessions();
     if (sessions.length === 0) return;
@@ -270,16 +282,17 @@ export class TelegramBridgeService {
       msg = `*${fromName}:* ${cleanedText}`;
     }
 
-    const promises: Promise<void>[] = [];
+    const sentWppIds = await Promise.all(
+      sessions.map((session) => {
+        this.touchSession(session); // prevent zombie cleanup
+        return this.whatsappService.sendMessage(session, msg);
+      }),
+    );
 
-    for (const session of sessions) {
-      this.touchSession(session); // prevent zombie cleanup
-      promises.push(
-        this.whatsappService.sendMessage(session, msg).then(() => {}),
-      );
+    if (tgMessageId) {
+      const validIds = sentWppIds.filter((id): id is string => Boolean(id));
+      this.tracker.track(tgMessageId, validIds);
     }
-
-    await Promise.all(promises);
   }
 
   // ── Media: WhatsApp → Telegram ────────────────────────────
@@ -292,7 +305,8 @@ export class TelegramBridgeService {
     isSticker?: boolean,
     replyContext?: { text: string; from?: string },
     durationSeconds?: number,
-  ): Promise<void> {
+    wppMessageId?: string,
+  ): Promise<number | null> {
     this.touchSession(sender);
     console.log(
       `[BRIDGE→TG] sender=${sender} mimetype="${mimetype}" base64Len=${base64.length} caption="${(caption ?? "").slice(0, 40)}" fileName="${fileName ?? ""}" isSticker=${isSticker} duration=${durationSeconds}`,
@@ -319,19 +333,21 @@ export class TelegramBridgeService {
       captionWithUser = userLine;
     }
 
+    let tgMsgId: number | null = null;
+
     if (isSticker) {
       console.log(`[BRIDGE→TG] Sending as STICKER`);
-      await this.telegramService.sendSticker(this.groupId, base64);
+      tgMsgId = await this.telegramService.sendSticker(this.groupId, base64);
     } else if (mimetype.startsWith("image/")) {
       console.log(`[BRIDGE→TG] Sending as PHOTO`);
-      await this.telegramService.sendPhoto(
+      tgMsgId = await this.telegramService.sendPhoto(
         this.groupId,
         base64,
         captionWithUser,
       );
     } else if (mimetype.startsWith("video/")) {
       console.log(`[BRIDGE→TG] Sending as VIDEO`);
-      await this.telegramService.sendVideo(
+      tgMsgId = await this.telegramService.sendVideo(
         this.groupId,
         base64,
         captionWithUser,
@@ -339,14 +355,14 @@ export class TelegramBridgeService {
     } else if (mimetype.startsWith("audio/")) {
       if (mimetype.includes("ogg") && mimetype.includes("opus")) {
         console.log(`[BRIDGE→TG] Sending as VOICE (ogg/opus)`);
-        await this.telegramService.sendVoice(
+        tgMsgId = await this.telegramService.sendVoice(
           this.groupId,
           base64,
           durationSeconds,
         );
       } else {
         console.log(`[BRIDGE→TG] Sending as AUDIO (${mimetype})`);
-        await this.telegramService.sendAudio(
+        tgMsgId = await this.telegramService.sendAudio(
           this.groupId,
           base64,
           captionWithUser,
@@ -354,7 +370,7 @@ export class TelegramBridgeService {
       }
     } else {
       console.log(`[BRIDGE→TG] Sending as DOCUMENT`);
-      await this.telegramService.sendDocument(
+      tgMsgId = await this.telegramService.sendDocument(
         this.groupId,
         base64,
         captionWithUser,
@@ -363,7 +379,7 @@ export class TelegramBridgeService {
     }
 
     // ── Echo media to the other active bridge users ──────────
-    await this.broadcastMediaEcho(
+    const echoIds = await this.broadcastMediaEcho(
       sender,
       base64,
       mimetype,
@@ -371,6 +387,13 @@ export class TelegramBridgeService {
       fileName,
       isSticker,
     );
+
+    if (tgMsgId) {
+      const allWppIds = [...(wppMessageId ? [wppMessageId] : []), ...echoIds];
+      this.tracker.track(tgMsgId, allWppIds);
+    }
+
+    return tgMsgId;
   }
 
   /**
@@ -383,9 +406,9 @@ export class TelegramBridgeService {
     caption?: string,
     fileName?: string,
     isSticker?: boolean,
-  ): Promise<void> {
+  ): Promise<string[]> {
     const sessions = this.getVerifiedActiveSessions().filter((s) => s !== sender);
-    if (sessions.length === 0) return;
+    if (sessions.length === 0) return [];
 
     const userName = this.escapeHtml(getUserName(sender));
 
@@ -404,13 +427,12 @@ export class TelegramBridgeService {
       : `*${userName}:* ${icon}`;
 
     console.log(`[BRIDGE ECHO] media broadcasting to ${sessions.join(", ")}`);
-    await Promise.all(
+    const results = await Promise.all(
       sessions.map((s) =>
-        this.whatsappService
-          .sendMedia(s, base64, mimetype, captionWpp, fileName, isSticker)
-          .then(() => {}),
+        this.whatsappService.sendMedia(s, base64, mimetype, captionWpp, fileName, isSticker),
       ),
     );
+    return results.filter((id): id is string => Boolean(id));
   }
 
   // ── Media: Telegram → WhatsApp ────────────────────────────
@@ -422,6 +444,7 @@ export class TelegramBridgeService {
     fileName?: string,
     isSticker?: boolean,
     replyTo?: { text: string; fromName: string; isFromBot?: boolean },
+    tgMessageId?: number,
   ): Promise<void> {
     const sessions = this.getVerifiedActiveSessions();
     if (sessions.length === 0) return;
@@ -456,25 +479,64 @@ export class TelegramBridgeService {
         : `*${fromName}:* ${icon}`;
     }
 
-    const promises: Promise<void>[] = [];
+    const sentWppIds = await Promise.all(
+      sessions.map((session) => {
+        this.touchSession(session); // prevent zombie cleanup
+        return this.whatsappService.sendMedia(
+          session,
+          base64,
+          mimetype,
+          captionWithUser,
+          fileName,
+          isSticker,
+        );
+      }),
+    );
 
-    for (const session of sessions) {
-      this.touchSession(session); // prevent zombie cleanup
-      promises.push(
-        this.whatsappService
-          .sendMedia(
-            session,
-            base64,
-            mimetype,
-            captionWithUser,
-            fileName,
-            isSticker,
-          )
-          .then(() => {}),
-      );
+    if (tgMessageId) {
+      const validIds = sentWppIds.filter((id): id is string => Boolean(id));
+      this.tracker.track(tgMessageId, validIds);
+    }
+  }
+
+  // ── Reaction Handlers: Telegram ⟷ WhatsApp ──────────────────
+
+  async handleTelegramReaction(
+    tgMessageId: number,
+    emoji: string,
+    fromName: string,
+  ): Promise<void> {
+    const wppMessageIds = this.tracker.getWppMessageIds(tgMessageId);
+    if (!wppMessageIds.length) {
+      console.log(`[REACTION TG→WPP] No matching WhatsApp message found for TG msg ${tgMessageId}`);
+      return;
     }
 
-    await Promise.all(promises);
+    console.log(
+      `[REACTION TG→WPP] Propagating emoji "${emoji}" from ${fromName} (TG ${tgMessageId}) to ${wppMessageIds.length} WhatsApp message(s)`,
+    );
+
+    await Promise.all(
+      wppMessageIds.map((wppId) => this.whatsappService.sendReaction(wppId, emoji)),
+    );
+  }
+
+  async handleWhatsAppReaction(
+    wppMessageId: string,
+    emoji: string,
+    sender: string,
+  ): Promise<void> {
+    const tgMessageId = this.tracker.getTgMessageId(wppMessageId);
+    if (!tgMessageId) {
+      console.log(`[REACTION WPP→TG] No matching Telegram message found for WPP msg ${wppMessageId}`);
+      return;
+    }
+
+    console.log(
+      `[REACTION WPP→TG] Propagating emoji "${emoji}" from ${sender} (WPP ${wppMessageId}) to TG msg ${tgMessageId}`,
+    );
+
+    await this.telegramService.setMessageReaction(this.groupId, tgMessageId, emoji);
   }
 
   getActiveCount(): number {

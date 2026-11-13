@@ -51,6 +51,18 @@ interface WahaContact {
     isWAContact?: boolean;
 }
 
+interface WahaReactionPayload {
+    id: string;
+    from: string;
+    fromMe: boolean;
+    to: string;
+    timestamp: number;
+    reaction: {
+        text: string;
+        messageId: string;
+    };
+}
+
 export class WahaClient {
     private baseUrl: string;
     private apiKey: string;
@@ -58,6 +70,7 @@ export class WahaClient {
 
     private messageHandler: IMessageHandler | null = null;
     private onConnectedCallback: ((number: string) => void) | null = null;
+    private onReactionCallback: ((messageId: string, emoji: string, sender: string) => void) | null = null;
     private connectedNumber: string | null = null;
 
     private processedMessageIds: SimpleTTLCache<string, true>;
@@ -267,6 +280,9 @@ export class WahaClient {
                 break;
             case "message":
                 this.handleIncomingWahaMessage(payload as WahaMessagePayload);
+                break;
+            case "message.reaction":
+                this.handleIncomingReaction(payload as WahaReactionPayload);
                 break;
         }
     }
@@ -512,6 +528,26 @@ export class WahaClient {
         handler: (base64: string, mimetype: string, sender: string, caption?: string, fileName?: string, durationSeconds?: number, isSticker?: boolean, replyContext?: ReplyContext, messageId?: string) => Promise<void>,
     ): void {
         this.incomingMediaHandler = handler;
+    }
+
+    setOnReactionCallback(callback: (messageId: string, emoji: string, sender: string) => void): void {
+        this.onReactionCallback = callback;
+    }
+
+    private handleIncomingReaction(payload: WahaReactionPayload): void {
+        if (!payload || payload.fromMe) return;
+
+        const targetMsgId = payload.reaction?.messageId;
+        const emoji = payload.reaction?.text ?? "";
+        const sender = payload.from;
+
+        if (!targetMsgId) return;
+
+        console.log(`[WPP REACTION] sender=${sender} targetMsgId=${targetMsgId} emoji="${emoji}"`);
+
+        if (this.onReactionCallback) {
+            this.onReactionCallback(targetMsgId, emoji, sender);
+        }
     }
 
     // ── REST API: Send Text ──────────────────────────────

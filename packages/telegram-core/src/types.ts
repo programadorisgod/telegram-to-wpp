@@ -7,5 +7,6 @@ export interface ReplyInfo {
 export interface TelegramConfig {
   botToken: string;
   groupId: number;
-  onMessage?: (text: string, fromName: string, replyTo?: ReplyInfo) => void;
+  onMessage?: (text: string, fromName: string, replyTo?: ReplyInfo, messageId?: number) => void;
+  onReaction?: (messageId: number, emoji: string, fromName: string) => void;
 }
