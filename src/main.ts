@@ -114,17 +114,22 @@ class App {
 
     // ── Universal incoming media handler (bridge mode only) ──
     this.wahaClient.setIncomingMediaHandler(
-      async (base64: string, mimetype: string, sender: string, caption?: string, fileName?: string, durationSeconds?: number, isSticker?: boolean, replyContext?: { text: string; from?: string }) => {
+      async (base64: string, mimetype: string, sender: string, caption?: string, fileName?: string, durationSeconds?: number, isSticker?: boolean, replyContext?: { text: string; from?: string }, messageId?: string) => {
         try {
           if (this.telegramBridgeService?.isActive(sender)) {
+            this.stateMachine.setState(sender, { context: "bridge::active", data: {} });
             await this.telegramBridgeService.sendMediaToTelegram(
               sender, base64, mimetype, caption, fileName, isSticker, replyContext, durationSeconds,
             );
             logger.info({ sender, mimetype }, "Media sent to Telegram OK");
-            await this.whatsappService.sendMessage(
-              sender,
-              "✅ Media enviado al grupo",
-            );
+            if (messageId) {
+              await this.whatsappService.sendReaction(messageId, "✅");
+            } else {
+              await this.whatsappService.sendMessage(
+                sender,
+                "✅ Media enviado al grupo",
+              );
+            }
           } else {
             await this.whatsappService.sendMessage(
               sender,
@@ -191,6 +196,7 @@ class App {
 
       // ── Restore persistent conversation states ──
       await this.stateMachine.loadFromDB();
+      this.telegramBridgeService?.syncFromStateMachine();
 
       this.wahaClient.setOnConnectedCallback((number: string) => {
         this.whatsappService.setSenderNumber(number);
@@ -206,6 +212,12 @@ class App {
       this.whatsappService.setEditMessageSender(
         async (to: string, messageId: string, content: string) => {
           await this.wahaClient.editMessage(to, messageId, content);
+        },
+      );
+
+      this.whatsappService.setReactionSender(
+        async (messageId: string, emoji: string) => {
+          return await this.wahaClient.sendReaction(messageId, emoji);
         },
       );
 
@@ -249,7 +261,9 @@ class App {
 
   async stop(): Promise<void> {
     logger.info("Deteniendo aplicación...");
-    await this.wahaClient.logout();
+    if (typeof this.wahaClient.disconnect === 'function') {
+      await this.wahaClient.disconnect();
+    }
     this.telegramClient?.stop();
     process.exit(0);
   }

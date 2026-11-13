@@ -5,5 +5,5 @@ export interface ReplyContext {
 }
 
 export interface IMessageHandler {
-  handle(text: string, sender: string, replyContext?: ReplyContext): Promise<void>;
+  handle(text: string, sender: string, replyContext?: ReplyContext, messageId?: string): Promise<void>;
 }

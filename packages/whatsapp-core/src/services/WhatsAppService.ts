@@ -19,6 +19,7 @@ export class WhatsAppService implements IWhatsAppService {
         | ((base64: string, mimetype: string, sender: string, caption?: string, fileName?: string, durationSeconds?: number, isSticker?: boolean) => Promise<void>)
         | null = null;
     private searchHandler: ((query: string) => Promise<IContactSearchResult[]>) | null = null;
+    private reactionHandler: ((messageId: string, emoji: string) => Promise<boolean>) | null = null;
 
     setSenderNumber(number: string): void {
         this.sender = number;
@@ -54,6 +55,10 @@ export class WhatsAppService implements IWhatsAppService {
 
     setContactSearchHandler(handler: (query: string) => Promise<IContactSearchResult[]>): void {
         this.searchHandler = handler;
+    }
+
+    setReactionSender(handler: (messageId: string, emoji: string) => Promise<boolean>): void {
+        this.reactionHandler = handler;
     }
 
     setIncomingMediaHandler(
@@ -123,5 +128,13 @@ export class WhatsAppService implements IWhatsAppService {
     async searchContacts(query: string): Promise<IContactSearchResult[]> {
         if (!this.searchHandler) return [];
         return this.searchHandler(query);
+    }
+
+    async sendReaction(messageId: string, emoji: string): Promise<boolean> {
+        if (this.reactionHandler) {
+            return await this.reactionHandler(messageId, emoji);
+        }
+        console.log(`[WHATSAPP REACTION] messageId=${messageId} emoji="${emoji}"`);
+        return false;
     }
 }

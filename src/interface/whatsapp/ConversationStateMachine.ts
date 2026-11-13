@@ -43,6 +43,14 @@ export class ConversationStateMachine {
     return state.context.includes("::waiting") || state.context.startsWith("waiting");
   }
 
+  /** Return user IDs that currently have the given context */
+  getActiveUsersByContext(context: string): string[] {
+    return this.userStates
+      .entries()
+      .filter(([_, state]) => state.context === context)
+      .map(([userId]) => userId);
+  }
+
   /** Return count of active (non-expired) user states */
   get activeStateCount(): number {
     return this.userStates.size;

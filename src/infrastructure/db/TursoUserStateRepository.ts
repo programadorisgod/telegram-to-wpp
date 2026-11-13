@@ -1,4 +1,4 @@
-import { eq, lt } from "drizzle-orm";
+import { eq, lt, and, ne } from "drizzle-orm";
 import type { DrizzleDB } from "@task-bot/db-core";
 import { userStates } from "@task-bot/db-core";
 
@@ -43,6 +43,11 @@ export class TursoUserStateRepository {
     async deleteStale(beforeDate: Date): Promise<void> {
         await this.db
             .delete(userStates)
-            .where(lt(userStates.updatedAt, beforeDate));
+            .where(
+                and(
+                    lt(userStates.updatedAt, beforeDate),
+                    ne(userStates.context, "bridge::active"),
+                ),
+            );
     }
 }

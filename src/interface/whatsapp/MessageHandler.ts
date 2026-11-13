@@ -13,7 +13,7 @@ export class MessageHandler implements IMessageHandler {
         private telegramBridgeService?: TelegramBridgeService,
     ) {}
 
-    async handle(text: string, sender: string, replyContext?: ReplyContext): Promise<void> {
+    async handle(text: string, sender: string, replyContext?: ReplyContext, messageId?: string): Promise<void> {
         // ── Auth gate ─────────────────────────────────────
         if (this.authorizedIds.size > 0 && !this.authorizedIds.has(sender)) {
             console.warn(`[AUTH] Unauthorized access attempt from: ${sender}`);
@@ -35,8 +35,14 @@ export class MessageHandler implements IMessageHandler {
                 );
                 return;
             }
+            this.telegramBridgeService.touchSession(sender);
+            this.stateMachine.setState(sender, { context: "bridge::active", data: state.data });
             await this.telegramBridgeService.sendToTelegram(sender, text, replyContext);
-            await this.whatsappService.sendMessage(sender, "✅ Mensaje enviado al grupo");
+            if (messageId) {
+                await this.whatsappService.sendReaction(messageId, "✅");
+            } else {
+                await this.whatsappService.sendMessage(sender, "✅ Mensaje enviado al grupo");
+            }
             return;
         }
 
@@ -49,9 +55,10 @@ export class MessageHandler implements IMessageHandler {
         // Route numeric commands and aliases to features
         for (const feature of this.features) {
             if (normalizedText === "1" || (feature.getTextAliases?.() || []).includes(normalizedText)) {
-                this.stateMachine.setState(sender, { context: feature.name + "::menu", data: {} });
                 const handled = await feature.handleSubmenuCommand?.(sender, normalizedText, {});
                 if (handled) return;
+                this.stateMachine.setState(sender, { context: feature.name + "::menu", data: {} });
+                return;
             }
         }
 

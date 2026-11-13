@@ -30,4 +30,7 @@ export interface IWhatsAppService {
 
   /** Buscar contactos de WhatsApp por nombre/número */
   searchContacts(query: string): Promise<IContactSearchResult[]>;
+
+  /** Reaccionar a un mensaje con un emoji */
+  sendReaction(messageId: string, emoji: string): Promise<boolean>;
 }

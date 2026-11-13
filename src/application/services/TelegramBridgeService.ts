@@ -29,7 +29,15 @@ export class TelegramBridgeService {
 
   isActive(sender: string): boolean {
     this.cleanupZombies();
-    return this.activeSessions.has(sender);
+    if (this.activeSessions.has(sender)) return true;
+    if (this.stateMachine) {
+      const state = this.stateMachine.getState(sender);
+      if (state.context === "bridge::active") {
+        this.activeSessions.set(sender, Date.now());
+        return true;
+      }
+    }
+    return false;
   }
 
   enterBridge(sender: string): void {
@@ -41,8 +49,22 @@ export class TelegramBridgeService {
   }
 
   /** Touch session timestamp to prevent zombie cleanup */
-  private touchSession(sender: string): void {
+  touchSession(sender: string): void {
     this.activeSessions.set(sender, Date.now());
+  }
+
+  /** Synchronize active bridge sessions from state machine (e.g. after startup/DB restore) */
+  syncFromStateMachine(): void {
+    if (!this.stateMachine) return;
+    const activeUsers = this.stateMachine.getActiveUsersByContext("bridge::active");
+    for (const user of activeUsers) {
+      this.activeSessions.set(user, Date.now());
+    }
+    if (activeUsers.length > 0) {
+      console.log(
+        `[BRIDGE] Synced ${activeUsers.length} active session(s) from state machine: ${activeUsers.join(", ")}`,
+      );
+    }
   }
 
   /**
@@ -94,6 +116,16 @@ export class TelegramBridgeService {
     for (const [sender, lastActive] of this.activeSessions.entries()) {
       if (now - lastActive > this.sessionTtlMs) {
         this.activeSessions.delete(sender);
+        if (this.stateMachine) {
+          const state = this.stateMachine.getState(sender);
+          if (state.context === "bridge::active") {
+            this.stateMachine.setState(sender, { context: "main", data: {} });
+          }
+        }
+        this.whatsappService.sendMessage(
+          sender,
+          "🔌 Tu sesión de bridge ha finalizado por inactividad. Envía 1 para reactivar.",
+        ).catch(() => {});
       }
     }
   }
@@ -101,10 +133,21 @@ export class TelegramBridgeService {
   /**
    * Return only sessions that are verified active:
    * present in activeSessions AND have bridge::active state in the state machine.
-   * Also cleans up stale entries as a side effect.
+   * Also self-heals by pulling any bridge::active sessions from the state machine.
    */
-  private getVerifiedActiveSessions(): string[] {
+  getVerifiedActiveSessions(): string[] {
     this.cleanupZombies();
+
+    // Self-heal: pull any active bridge users from stateMachine into activeSessions
+    if (this.stateMachine) {
+      const activeUsers = this.stateMachine.getActiveUsersByContext("bridge::active");
+      for (const user of activeUsers) {
+        if (!this.activeSessions.has(user)) {
+          this.activeSessions.set(user, Date.now());
+        }
+      }
+    }
+
     const verified: string[] = [];
     for (const sender of this.activeSessions.keys()) {
       if (this.stateMachine) {
@@ -182,6 +225,7 @@ export class TelegramBridgeService {
     text: string,
     replyTo?: { text: string; from?: string },
   ): Promise<void> {
+    this.touchSession(sender);
     const userName = this.escapeHtml(getUserName(sender));
     const convertedText = wppMarkdownToHtml(this.escapeHtml(text));
     let msg: string;
@@ -249,6 +293,7 @@ export class TelegramBridgeService {
     replyContext?: { text: string; from?: string },
     durationSeconds?: number,
   ): Promise<void> {
+    this.touchSession(sender);
     console.log(
       `[BRIDGE→TG] sender=${sender} mimetype="${mimetype}" base64Len=${base64.length} caption="${(caption ?? "").slice(0, 40)}" fileName="${fileName ?? ""}" isSticker=${isSticker} duration=${durationSeconds}`,
     );

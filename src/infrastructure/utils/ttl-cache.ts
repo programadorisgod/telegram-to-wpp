@@ -85,6 +85,18 @@ export class TTLCache<K, V> {
     return this.store.size;
   }
 
+  /** Return non-expired [key, value] pairs */
+  entries(): [K, V][] {
+    const now = Date.now();
+    const result: [K, V][] = [];
+    for (const [key, entry] of this.store.entries()) {
+      if (now <= entry.expiresAt) {
+        result.push([key, entry.value]);
+      }
+    }
+    return result;
+  }
+
   /**
    * Remove all expired entries. Returns the number of entries removed.
    */

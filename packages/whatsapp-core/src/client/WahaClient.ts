@@ -13,7 +13,7 @@ export interface QrStatus {
 }
 
 interface WahaMessagePayload {
-    id: { id: string; _serialized: string };
+    id: { id: string; _serialized: string } | string;
     from: string;
     to: string;
     body: string;
@@ -80,7 +80,7 @@ export class WahaClient {
     private readonly senderQueues: SimpleTTLCache<string, ReturnType<typeof pLimit>>;
 
     private incomingMediaHandler:
-        | ((base64: string, mimetype: string, sender: string, caption?: string, fileName?: string, durationSeconds?: number, isSticker?: boolean, replyContext?: ReplyContext) => Promise<void>)
+        | ((base64: string, mimetype: string, sender: string, caption?: string, fileName?: string, durationSeconds?: number, isSticker?: boolean, replyContext?: ReplyContext, messageId?: string) => Promise<void>)
         | null = null;
 
     private ws: WebSocket | null = null;
@@ -317,6 +317,14 @@ export class WahaClient {
         }
     }
 
+    private getMsgId(msg: WahaMessagePayload): string | undefined {
+        if (typeof msg.id === "string") return msg.id;
+        if (msg.id && typeof msg.id === "object") {
+            return (msg.id as { _serialized?: string; id?: string })._serialized || (msg.id as { _serialized?: string; id?: string }).id;
+        }
+        return undefined;
+    }
+
     private async handleIncomingWahaMessage(msg: WahaMessagePayload): Promise<void> {
         if (msg.fromMe) return;
 
@@ -327,7 +335,7 @@ export class WahaClient {
             return;
         }
 
-        const msgId = msg.id?.id || msg.id?._serialized;
+        const msgId = this.getMsgId(msg);
         if (msgId && this.processedMessageIds.has(msgId)) {
             console.log(`[DUPLICATE] Skip message ${msgId}`);
             return;
@@ -383,7 +391,7 @@ export class WahaClient {
             this.senderQueues.set(msg.from, queue);
         }
         this.globalLimiter(() =>
-            queue!(() => this.messageHandler?.handle(body, msg.from, replyContext)),
+            queue!(() => this.messageHandler?.handle(body, msg.from, replyContext, msgId)),
         );
     }
 
@@ -456,6 +464,8 @@ export class WahaClient {
             throw err;
         }
 
+        const msgId = this.getMsgId(msg);
+
         await this.incomingMediaHandler(
             base64,
             mimetype,
@@ -465,6 +475,7 @@ export class WahaClient {
             duration,
             isSticker,
             replyContext,
+            msgId,
         );
     }
 
@@ -498,7 +509,7 @@ export class WahaClient {
     }
 
     setIncomingMediaHandler(
-        handler: (base64: string, mimetype: string, sender: string, caption?: string, fileName?: string, durationSeconds?: number, isSticker?: boolean, replyContext?: ReplyContext) => Promise<void>,
+        handler: (base64: string, mimetype: string, sender: string, caption?: string, fileName?: string, durationSeconds?: number, isSticker?: boolean, replyContext?: ReplyContext, messageId?: string) => Promise<void>,
     ): void {
         this.incomingMediaHandler = handler;
     }
@@ -567,6 +578,32 @@ export class WahaClient {
         }
     }
 
+    // ── REST API: Send Reaction ─────────────────────────
+
+    async sendReaction(messageId: string, reaction: string): Promise<boolean> {
+        console.log(`[REACTION] messageId=${messageId} emoji="${reaction}"`);
+        try {
+            const res = await fetch(`${this.baseUrl}/api/reaction`, {
+                method: "PUT",
+                headers: this.apiHeaders,
+                body: JSON.stringify({
+                    session: this.sessionName,
+                    messageId,
+                    reaction,
+                }),
+            });
+            if (!res.ok) {
+                const text = await res.text();
+                console.error(`[REACTION] Error ${res.status}: ${text}`);
+                return false;
+            }
+            return true;
+        } catch (err) {
+            console.error(`[REACTION] error:`, err);
+            return false;
+        }
+    }
+
     // ── REST API: Send Media ─────────────────────────────
 
     async sendMedia(
@@ -614,11 +651,20 @@ export class WahaClient {
             body.caption = caption;
         }
 
-        const res = await fetch(`${this.baseUrl}${endpoint}`, {
+        let res = await fetch(`${this.baseUrl}${endpoint}`, {
             method: "POST",
             headers: this.apiHeaders,
             body: JSON.stringify(body),
         });
+
+        if (!res.ok && endpoint === "/api/sendSticker") {
+            endpoint = "/api/sendFile";
+            res = await fetch(`${this.baseUrl}${endpoint}`, {
+                method: "POST",
+                headers: this.apiHeaders,
+                body: JSON.stringify(body),
+            });
+        }
 
         if (!res.ok) {
             const text = await res.text();
@@ -817,7 +863,7 @@ export class WahaClient {
         return this.sessionStatus;
     }
 
-    async logout(): Promise<void> {
+    async disconnect(): Promise<void> {
         this.clearWsPingTimer();
         if (this.wsReconnectTimer) {
             clearTimeout(this.wsReconnectTimer);
@@ -827,6 +873,10 @@ export class WahaClient {
             this.ws.close();
             this.ws = null;
         }
+    }
+
+    async logout(): Promise<void> {
+        await this.disconnect();
         try {
             await fetch(
                 `${this.baseUrl}/api/sessions/${this.sessionName}/logout`,
