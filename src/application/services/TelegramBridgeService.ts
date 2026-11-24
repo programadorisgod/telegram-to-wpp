@@ -248,6 +248,7 @@ export class TelegramBridgeService {
       msg = `<b>${userName}:</b> ${convertedText}`;
     }
     const tgMsgId = await this.telegramService.sendMessage(msg, this.groupId);
+    console.log(`[BRIDGE→TG] sender=${sender} (${userName}) tgMsgId=${tgMsgId}`);
 
     // ── Echo to the other active bridge users ─────────────────
     const echoIds = await this.broadcastEcho(sender, text, replyTo);

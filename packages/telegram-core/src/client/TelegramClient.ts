@@ -1,6 +1,46 @@
+import dns from "node:dns";
 import https from "node:https";
 import { Telegraf } from "telegraf";
 import type { TelegramConfig } from "../types";
+
+// ── Telegram Bot API Allowed Reaction Emojis ─────
+export const TG_ALLOWED_REACTION_EMOJIS = new Set([
+  "❤", "👍", "👎", "🔥", "🥰", "👏", "😁", "🤔", "🤯", "😱",
+  "🤬", "😢", "🎉", "🤩", "🤮", "💩", "🙏", "👌", "🕊", "🤡",
+  "🥱", "🥴", "😍", "🐳", "❤‍🔥", "🌚", "🌭", "💯", "🤣", "⚡",
+  "🍌", "🏆", "💔", "🤨", "😐", "🍓", "🍾", "💋", "🖕", "😈",
+  "😴", "😭", "🤓", "👻", "👨‍💻", "👀", "🎃", "🙈", "😇", "😨",
+  "🤝", "✍", "🤗", "🫡", "🎅", "🎄", "☃", "💅", "🤪", "🗿",
+  "🆒", "💘", "🙉", "🦄", "😘", "💊", "🙊", "😎", "👾", "🤷‍♂",
+  "🤷", "🤷‍♀", "😡",
+]);
+
+const EMOJI_MAP: Record<string, string> = {
+  "😂": "🤣",
+  "❤️": "❤",
+  "✅": "👍",
+  "✔️": "👍",
+  "☑️": "👍",
+  "🤥": "🤡",
+  "😮": "😱",
+  "😯": "😱",
+  "😲": "🤯",
+  "🥺": "🥹",
+  "🥳": "🎉",
+  "🙌": "👏",
+  "✨": "⚡",
+  "💪": "🫡",
+};
+
+export function mapToTelegramEmoji(emoji: string): string | null {
+  if (!emoji) return null;
+  if (TG_ALLOWED_REACTION_EMOJIS.has(emoji)) return emoji;
+  const stripped = emoji.replace(/\uFE0F/g, "");
+  if (TG_ALLOWED_REACTION_EMOJIS.has(stripped)) return stripped;
+  if (EMOJI_MAP[emoji]) return EMOJI_MAP[emoji];
+  if (EMOJI_MAP[stripped]) return EMOJI_MAP[stripped];
+  return null;
+}
 
 // ── Mime type constants ─────────────────────────
 const MIME_WEBP = "image/webp";
@@ -148,16 +188,24 @@ function messageTextAndEntities(
 export class TelegramClient {
   private bot: Telegraf;
   private incomingMediaHandler: IncomingMediaHandler | null = null;
+  private agent: https.Agent;
 
   constructor(private config: TelegramConfig) {
-    const agent = new https.Agent({
-      family: 4,
-      autoSelectFamily: false,
+    this.agent = new https.Agent({
       keepAlive: true,
       keepAliveMsecs: 20000,
+      lookup: (hostname, options, callback) => {
+        dns.lookup(hostname, { all: true }, (err, addresses) => {
+          if (err) return callback(err, "" as any);
+          const ipv4Only = Array.isArray(addresses)
+            ? addresses.filter((a) => a.family === 4)
+            : addresses;
+          callback(null, ipv4Only as any);
+        });
+      },
     });
     this.bot = new Telegraf(config.botToken, {
-      telegram: { agent },
+      telegram: { agent: this.agent },
     });
   }
 
@@ -434,6 +482,30 @@ export class TelegramClient {
     launchWithRetry();
   }
 
+  private downloadBuffer(url: string): Promise<Buffer> {
+    return new Promise((resolve, reject) => {
+      https
+        .get(url, { agent: this.agent }, (res) => {
+          if (
+            res.statusCode &&
+            res.statusCode >= 300 &&
+            res.statusCode < 400 &&
+            res.headers.location
+          ) {
+            return this.downloadBuffer(res.headers.location).then(resolve, reject);
+          }
+          if (res.statusCode && res.statusCode >= 400) {
+            return reject(new Error(`Failed to download: status ${res.statusCode}`));
+          }
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk) => chunks.push(chunk));
+          res.on("end", () => resolve(Buffer.concat(chunks)));
+          res.on("error", reject);
+        })
+        .on("error", reject);
+    });
+  }
+
   private async handleIncomingFile(
     fileId: string,
     mimetype: string,
@@ -446,8 +518,7 @@ export class TelegramClient {
   ): Promise<void> {
     try {
       const link = await this.bot.telegram.getFileLink(fileId);
-      const response = await fetch(link.href);
-      const buffer = Buffer.from(await response.arrayBuffer());
+      const buffer = await this.downloadBuffer(link.href);
       const base64 = buffer.toString("base64");
 
       if (this.incomingMediaHandler) {
@@ -467,15 +538,17 @@ export class TelegramClient {
   }
 
   async sendMessage(text: string, chatId?: number): Promise<number | null> {
+    const targetChat = chatId ?? this.config.groupId;
     try {
       const res = await this.bot.telegram.sendMessage(
-        chatId ?? this.config.groupId,
+        targetChat,
         text,
         { parse_mode: "HTML" },
       );
+      console.log(`[TG SEND] to=${targetChat} msgId=${res.message_id} text="${text.replace(/\n/g, ' ').slice(0, 50)}..."`);
       return res.message_id;
     } catch (err) {
-      console.error("[TG SEND] Error sending message:", err);
+      console.error(`[TG SEND] Error sending message to ${targetChat}:`, err);
       return null;
     }
   }
@@ -596,7 +669,16 @@ export class TelegramClient {
     emoji: string,
   ): Promise<boolean> {
     try {
-      const reaction = emoji ? [{ type: "emoji" as const, emoji }] : [];
+      if (!emoji) {
+        await this.bot.telegram.setMessageReaction(chatId, messageId, []);
+        return true;
+      }
+      const tgEmoji = mapToTelegramEmoji(emoji);
+      if (!tgEmoji) {
+        console.warn(`[TG REACTION] Emoji "${emoji}" not supported by Telegram Bot API, skipping`);
+        return false;
+      }
+      const reaction = [{ type: "emoji" as const, emoji: tgEmoji }];
       await this.bot.telegram.setMessageReaction(chatId, messageId, reaction as any);
       return true;
     } catch (err) {
