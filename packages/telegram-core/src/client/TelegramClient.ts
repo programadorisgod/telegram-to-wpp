@@ -1,3 +1,4 @@
+import https from "node:https";
 import { Telegraf } from "telegraf";
 import type { TelegramConfig } from "../types";
 
@@ -149,7 +150,15 @@ export class TelegramClient {
   private incomingMediaHandler: IncomingMediaHandler | null = null;
 
   constructor(private config: TelegramConfig) {
-    this.bot = new Telegraf(config.botToken);
+    const agent = new https.Agent({
+      family: 4,
+      autoSelectFamily: false,
+      keepAlive: true,
+      keepAliveMsecs: 20000,
+    });
+    this.bot = new Telegraf(config.botToken, {
+      telegram: { agent },
+    });
   }
 
   setOnMessageCallback(callback: (text: string, fromName: string, replyTo?: ReplyInfo, messageId?: number) => void): void {
@@ -407,9 +416,22 @@ export class TelegramClient {
       }
     });
 
-    this.bot.launch({
-      allowedUpdates: ["message", "edited_message", "message_reaction"],
-    });
+    const launchWithRetry = async (attempt = 1): Promise<void> => {
+      try {
+        await this.bot.launch({
+          allowedUpdates: ["message", "edited_message", "message_reaction"],
+        });
+        console.log("[TG] Bot launched successfully");
+      } catch (err: any) {
+        const delay = Math.min(attempt * 5000, 30000);
+        console.error(
+          `[TG] Launch failed (${err?.message || err}), retrying in ${delay / 1000}s (attempt ${attempt})...`,
+        );
+        setTimeout(() => launchWithRetry(attempt + 1), delay);
+      }
+    };
+
+    launchWithRetry();
   }
 
   private async handleIncomingFile(
@@ -437,7 +459,11 @@ export class TelegramClient {
   }
 
   stop(): void {
-    this.bot.stop();
+    try {
+      this.bot.stop();
+    } catch {
+      // Ignore if bot was not running yet
+    }
   }
 
   async sendMessage(text: string, chatId?: number): Promise<number | null> {

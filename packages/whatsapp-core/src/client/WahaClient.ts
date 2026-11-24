@@ -535,7 +535,8 @@ export class WahaClient {
     }
 
     private handleIncomingReaction(payload: WahaReactionPayload): void {
-        if (!payload || payload.fromMe) return;
+        if (!payload) return;
+        if (payload.fromMe) return;
 
         const targetMsgId = payload.reaction?.messageId;
         const emoji = payload.reaction?.text ?? "";
@@ -617,6 +618,10 @@ export class WahaClient {
     // ── REST API: Send Reaction ─────────────────────────
 
     async sendReaction(messageId: string, reaction: string): Promise<boolean> {
+        if (!messageId || !messageId.includes("_")) {
+            console.warn(`[REACTION] Invalid messageId format for WAHA: ${messageId}`);
+            return false;
+        }
         console.log(`[REACTION] messageId=${messageId} emoji="${reaction}"`);
         try {
             const res = await fetch(`${this.baseUrl}/api/reaction`, {

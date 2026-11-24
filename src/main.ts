@@ -170,7 +170,7 @@ class App {
     this.wahaClient.setOnReactionCallback(
       async (messageId: string, emoji: string, sender: string) => {
         try {
-          if (this.telegramBridgeService?.isActive(sender)) {
+          if (this.telegramBridgeService) {
             await this.telegramBridgeService.handleWhatsAppReaction(messageId, emoji, sender);
           }
         } catch (err) {
