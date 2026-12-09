@@ -195,13 +195,9 @@ export class TelegramClient {
       keepAlive: true,
       keepAliveMsecs: 20000,
       lookup: (hostname, options, callback) => {
-        dns.lookup(hostname, { all: true }, (err, addresses) => {
-          if (err) return callback(err, "" as any);
-          const ipv4Only = Array.isArray(addresses)
-            ? addresses.filter((a) => a.family === 4)
-            : addresses;
-          callback(null, ipv4Only as any);
-        });
+        const cb = typeof options === "function" ? options : callback;
+        const opts = typeof options === "object" ? { ...options, family: 4 } : { family: 4 };
+        dns.lookup(hostname, opts, cb);
       },
     });
     this.bot = new Telegraf(config.botToken, {
@@ -228,8 +224,19 @@ export class TelegramClient {
       // Filter messages from the bot itself
       if (ctx.botInfo && ctx.from.id === ctx.botInfo.id) return;
 
-      const fromName = ctx.from.first_name || ctx.from.username || "Unknown";
+      // Identify bot senders clearly for WhatsApp
+      const fromName = ctx.from.is_bot
+        ? `🤖 ${ctx.from.first_name || ctx.from.username || "Bot"}`
+        : (ctx.from.first_name || ctx.from.username || "Unknown");
       const messageId = ctx.message.message_id;
+
+      // Filter out transient bot status messages (e.g. "⏳ Espere...", "🤖 Pensando...", "⏳ Descargando...")
+      // so WhatsApp isn't spammed with temporary loading messages
+      const rawText = "text" in ctx.message && typeof ctx.message.text === "string" ? ctx.message.text : "";
+      if (ctx.from.is_bot && /^(?:⏳|🤖\s*Pensando\b|⚙\s*Procesando\b)/i.test(rawText.trim())) {
+        console.log(`[TG] Ignoring transient bot status message: "${rawText.trim()}"`);
+        return;
+      }
 
       // ── Convert caption with entities when present ──
       const msgCtx = ctx.message as any;
@@ -243,8 +250,9 @@ export class TelegramClient {
       const rawReply = (ctx.message as any).reply_to_message;
       if (rawReply) {
         const { text: replyText, entities: replyEntities } = messageTextAndEntities(rawReply);
-        const replyFromName =
-          rawReply.from?.first_name || rawReply.from?.username || "Unknown";
+        const replyFromName = rawReply.from?.is_bot
+          ? `🤖 ${rawReply.from?.first_name || rawReply.from?.username || "Bot"}`
+          : (rawReply.from?.first_name || rawReply.from?.username || "Unknown");
         const replyFromId = rawReply.from?.id;
         const isFromBot = ctx.botInfo ? replyFromId === ctx.botInfo.id : false;
 

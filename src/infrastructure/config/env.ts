@@ -32,6 +32,7 @@ const environmentSchema = z.object({
     BRIDGE_BOT_TOKEN: z.string().default(""),
     TELEGRAM_GROUP_ID: z.coerce.number().default(0),
     BRIDGE_AUTHORIZED_WPP_IDS: z.string().default(""),
+    LOCAL_BOT_IPC_URLS: z.string().default("http://127.0.0.1:5201/internal/bridge-update"),
 
     // ── Database (user_states for bridge state) ───────────────
     TURSO_URL: z.string().min(1, "TURSO_URL is required"),

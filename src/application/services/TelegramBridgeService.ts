@@ -231,7 +231,17 @@ export class TelegramBridgeService {
   ): Promise<number | null> {
     this.touchSession(sender);
     const userName = this.escapeHtml(getUserName(sender));
+    const isCommand = text.trim().startsWith("/");
     const convertedText = wppMarkdownToHtml(this.escapeHtml(text));
+    let commandText = convertedText;
+    if (isCommand) {
+      // If the command doesn't have an explicit @bot mention, address it to @TeamCodersBot
+      // to satisfy Telegram's Bot-to-Bot Communication explicit mention requirement
+      const firstWord = convertedText.split(/\s+/)[0];
+      if (!firstWord.includes("@")) {
+        commandText = convertedText.replace(/^(\/[^\s]+)/, "$1@TeamCodersBot");
+      }
+    }
     let msg: string;
     if (replyTo) {
       let quoted = this.cleanReplyText(replyTo.text);
@@ -240,15 +250,32 @@ export class TelegramBridgeService {
       const truncated = quoted.length > 45 ? quoted.slice(0, 43) + "…" : quoted;
       const cleanQuoted = wppMarkdownToHtml(this.escapeHtml(truncated));
       const replyName = this.escapeHtml(replyAuthor);
-      msg =
-        replyAuthor === replyTo.from
-          ? `<blockquote>${cleanQuoted}</blockquote>\n<b>${userName}:</b> ${convertedText}`
-          : `<blockquote><b>${replyName}:</b> ${cleanQuoted}</blockquote>\n<b>${userName}:</b> ${convertedText}`;
+
+      if (isCommand) {
+        const quoteHeader =
+          replyAuthor === replyTo.from
+            ? `<blockquote>${cleanQuoted}</blockquote>`
+            : `<blockquote><b>${replyName}:</b> ${cleanQuoted}</blockquote>`;
+        msg = `${commandText}\n\n${quoteHeader}\n👤 <i>${userName}</i>`;
+      } else {
+        msg =
+          replyAuthor === replyTo.from
+            ? `<blockquote>${cleanQuoted}</blockquote>\n<b>${userName}:</b> ${convertedText}`
+            : `<blockquote><b>${replyName}:</b> ${cleanQuoted}</blockquote>\n<b>${userName}:</b> ${convertedText}`;
+      }
     } else {
-      msg = `<b>${userName}:</b> ${convertedText}`;
+      if (isCommand) {
+        msg = `${commandText}\n\n👤 <i>${userName}</i>`;
+      } else {
+        msg = `<b>${userName}:</b> ${convertedText}`;
+      }
     }
     const tgMsgId = await this.telegramService.sendMessage(msg, this.groupId);
-    console.log(`[BRIDGE→TG] sender=${sender} (${userName}) tgMsgId=${tgMsgId}`);
+    console.log(`[BRIDGE→TG] sender=${sender} (${userName}) tgMsgId=${tgMsgId} isCommand=${isCommand}`);
+
+    if (isCommand) {
+      void this.dispatchLocalBotUpdate(sender, text, tgMsgId, replyTo);
+    }
 
     // ── Echo to the other active bridge users ─────────────────
     const echoIds = await this.broadcastEcho(sender, text, replyTo);
@@ -314,9 +341,19 @@ export class TelegramBridgeService {
     );
 
     const userName = this.escapeHtml(getUserName(sender));
+    const isCommand = caption ? caption.trim().startsWith("/") : false;
+    let commandCaption = caption ? wppMarkdownToHtml(this.escapeHtml(caption)) : "";
+    if (isCommand) {
+      const firstWord = commandCaption.split(/\s+/)[0];
+      if (!firstWord.includes("@")) {
+        commandCaption = commandCaption.replace(/^(\/[^\s]+)/, "$1@TeamCodersBot");
+      }
+    }
 
     const userLine = caption
-      ? `<b>${userName}:</b> ${wppMarkdownToHtml(this.escapeHtml(caption))}`
+      ? isCommand
+        ? `${commandCaption}\n\n👤 <i>${userName}</i>`
+        : `<b>${userName}:</b> ${wppMarkdownToHtml(this.escapeHtml(caption))}`
       : `<b>${userName}:</b> Message`;
 
     let captionWithUser: string;
@@ -388,6 +425,10 @@ export class TelegramBridgeService {
       fileName,
       isSticker,
     );
+
+    if (isCommand && caption) {
+      void this.dispatchLocalBotUpdate(sender, caption, tgMsgId, replyContext);
+    }
 
     if (tgMsgId) {
       const allWppIds = [...(wppMessageId ? [wppMessageId] : []), ...echoIds];
@@ -538,6 +579,86 @@ export class TelegramBridgeService {
     );
 
     await this.telegramService.setMessageReaction(this.groupId, tgMessageId, emoji);
+  }
+
+  private hashString(value: string): number {
+    let hash = 0;
+    for (let i = 0; i < value.length; i++) {
+      hash = (hash * 31 + value.charCodeAt(i)) | 0;
+    }
+    return Math.abs(hash) || 900000001;
+  }
+
+  /**
+   * Dispatches a synthetic Telegraf-compatible Update directly to local bots over HTTP
+   * so commands from WhatsApp execute without relying on Telegram's bot-to-bot filtering.
+   */
+  private async dispatchLocalBotUpdate(
+    sender: string,
+    text: string,
+    tgMsgId: number | null,
+    replyTo?: { text: string; from?: string },
+  ): Promise<void> {
+    const urls = env.LOCAL_BOT_IPC_URLS.split(",")
+      .map((u) => u.trim())
+      .filter(Boolean);
+    if (urls.length === 0) return;
+
+    const trimmed = text.trim();
+    const firstWord = trimmed.split(/\s+/)[0] ?? "";
+    const cleanText = trimmed.replace(/^(\/[^\s@]+)@[^\s]+/, "$1");
+    const cmdLength = firstWord.split("@")[0].length;
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const update = {
+      update_id: Date.now(),
+      message: {
+        message_id: tgMsgId ?? nowSec,
+        date: nowSec,
+        chat: { id: this.groupId, type: "supergroup" },
+        from: {
+          id: this.hashString(sender),
+          is_bot: false,
+          first_name: getUserName(sender),
+        },
+        text: cleanText,
+        entities: cmdLength > 1 ? [{ type: "bot_command", offset: 0, length: cmdLength }] : [],
+        ...(replyTo
+          ? {
+              reply_to_message: {
+                message_id: 0,
+                date: nowSec,
+                chat: { id: this.groupId, type: "supergroup" },
+                text: this.cleanReplyText(replyTo.text),
+                from: {
+                  id: 900000002,
+                  is_bot: false,
+                  first_name: getUserName(replyTo.from ?? "") || "Usuario",
+                },
+              },
+            }
+          : {}),
+      },
+    };
+
+    await Promise.allSettled(
+      urls.map(async (url) => {
+        try {
+          const res = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(update),
+            signal: AbortSignal.timeout(2500),
+          });
+          if (!res.ok) {
+            console.warn(`[BRIDGE IPC] ${url} responded ${res.status}`);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(`[BRIDGE IPC] Failed to dispatch to ${url}: ${msg}`);
+        }
+      }),
+    );
   }
 
   getActiveCount(): number {

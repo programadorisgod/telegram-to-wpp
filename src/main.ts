@@ -213,6 +213,53 @@ class App {
     this.app.get('/api/qr-status', (req, res) => {
       res.json(this.wahaClient.getQrStatus());
     });
+
+    this.app.post(
+      '/internal/bot-message',
+      express.json({ limit: '50mb' }),
+      async (req, res) => {
+        const ip = req.ip || req.socket.remoteAddress || '';
+        const isLoopback = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+        if (!isLoopback) {
+          res.status(403).json({ error: 'Forbidden' });
+          return;
+        }
+
+        const { fromName, text, media, tgMessageId, replyTo } = req.body ?? {};
+        if (!fromName || (!text && !media)) {
+          res.status(400).json({ error: 'Missing fromName or text/media' });
+          return;
+        }
+
+        try {
+          if (this.telegramBridgeService) {
+            if (media?.base64 && media?.mimetype) {
+              await this.telegramBridgeService.sendMediaToWhatsApp(
+                media.base64,
+                media.mimetype,
+                text,
+                fromName,
+                media.fileName,
+                media.isSticker,
+                replyTo,
+                tgMessageId,
+              );
+            } else if (text) {
+              await this.telegramBridgeService.sendToWhatsApp(
+                text,
+                fromName,
+                replyTo,
+                tgMessageId,
+              );
+            }
+          }
+          res.json({ ok: true });
+        } catch (err) {
+          logger.error({ err }, 'Error forwarding internal bot message to WhatsApp');
+          res.status(500).json({ error: 'Internal error' });
+        }
+      },
+    );
   }
 
   async start(): Promise<void> {
