@@ -37,6 +37,9 @@ export class MessageHandler implements IMessageHandler {
             }
             this.telegramBridgeService.touchSession(sender);
             this.stateMachine.setState(sender, { context: "bridge::active", data: state.data });
+            if (await this.telegramBridgeService.handleLocalBridgeCommand(sender, text)) {
+                return;
+            }
             await this.telegramBridgeService.sendToTelegram(sender, text, replyContext, messageId);
             if (messageId) {
                 await this.whatsappService.sendReaction(messageId, "✅");

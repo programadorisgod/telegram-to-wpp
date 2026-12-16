@@ -46,7 +46,7 @@ export class BridgeFeature implements BotFeature {
       this.telegramBridgeService.enterBridge(sender);
       await this.whatsappService.sendMessage(
         sender,
-        "🔗 Modo bridge activado. Escribí mensaje y se reenviará al grupo de Telegram. Mandá 'menu' o '0' para salir.",
+        "🔗 Modo bridge activado. Escribí mensaje y se reenviará al grupo de Telegram.\n💡 Usá `@nombre` para mencionar en Telegram, `@usuarios` para ver la lista, o 'menu'/'0' para salir.",
       );
       return true;
     }

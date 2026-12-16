@@ -551,6 +551,29 @@ export class WahaClient {
         }
     }
 
+    /**
+     * Extract a serialized WAHA message ID (`true_<chat>_<stanzaId>`) from a send response,
+     * falling back to constructing it from `key.id` when the serialized `id` is absent.
+     */
+    private extractSentMessageId(
+        to: string,
+        data: { id?: string | { _serialized?: string; id?: string }; key?: { id?: string } },
+    ): string | null {
+        const serializedId =
+            typeof data?.id === "string"
+                ? data.id
+                : data?.id?._serialized ?? data?.id?.id;
+
+        if (serializedId && serializedId.includes("_")) {
+            return serializedId;
+        }
+
+        const rawId = data?.key?.id ?? serializedId ?? null;
+        if (!rawId) return null;
+
+        return rawId.includes("_") ? rawId : `true_${to}_${rawId}`;
+    }
+
     // ── REST API: Send Text ──────────────────────────────
 
     async sendMessage(to: string, message: string): Promise<string | null> {
@@ -581,8 +604,8 @@ export class WahaClient {
             return null;
         }
 
-        const data = await res.json() as { key?: { id?: string }; id?: string };
-        const msgId = data?.key?.id ?? data?.id ?? null;
+        const data = await res.json() as { key?: { id?: string }; id?: string | { _serialized?: string; id?: string } };
+        const msgId = this.extractSentMessageId(to, data);
 
         console.log(`[SEND] to=${to} id=${msgId} text="${message.slice(0, 50)}..."`);
 
@@ -658,6 +681,7 @@ export class WahaClient {
         // Only static WebP stickers go through /api/sendSticker. Telegram video
         // stickers (webm) are sent as regular video.
         const isWebpSticker = !!isSticker && mimetype === "image/webp";
+        const isAudio = !isWebpSticker && mimetype.startsWith("audio/");
 
         // WhatsApp silently drops stickers whose WebP isn't 512x512-square,
         // lossless and with an alpha channel; re-encode it to a conformant one.
@@ -671,22 +695,27 @@ export class WahaClient {
         }
 
         const filePayload = {
-            mimetype: isWebpSticker ? "image/webp" : mimetype,
+            mimetype: isWebpSticker ? "image/webp" : isAudio ? "audio/ogg; codecs=opus" : mimetype,
             data: payloadBase64,
-            filename: fileName || this.guessFileName(mimetype),
+            filename: fileName || this.guessFileName(isAudio ? "audio/ogg" : mimetype),
         };
 
         let endpoint = "/api/sendFile";
         if (isWebpSticker) endpoint = "/api/sendSticker";
         else if (mimetype.startsWith("image/")) endpoint = "/api/sendImage";
         else if (mimetype.startsWith("video/")) endpoint = "/api/sendVideo";
-        else if (mimetype.startsWith("audio/")) endpoint = "/api/sendVoice";
+        else if (isAudio) endpoint = "/api/sendVoice";
 
         const body: Record<string, unknown> = {
             session: this.sessionName,
             chatId: to,
             file: filePayload,
         };
+
+        if (isAudio) {
+            // Convert audio via WAHA ffmpeg/opustags to WhatsApp-compatible Opus PTT
+            body.convert = true;
+        }
 
         if (caption && endpoint !== "/api/sendVoice" && endpoint !== "/api/sendSticker") {
             body.caption = caption;
@@ -698,23 +727,36 @@ export class WahaClient {
             body: JSON.stringify(body),
         });
 
-        if (!res.ok && endpoint === "/api/sendSticker") {
+        if (!res.ok && (endpoint === "/api/sendSticker" || endpoint === "/api/sendVoice")) {
+            const fallbackBody: Record<string, unknown> = {
+                session: this.sessionName,
+                chatId: to,
+                file: {
+                    mimetype,
+                    data: payloadBase64,
+                    filename: fileName || this.guessFileName(mimetype),
+                },
+                ...(caption ? { caption } : {}),
+            };
             endpoint = "/api/sendFile";
             res = await fetch(`${this.baseUrl}${endpoint}`, {
                 method: "POST",
                 headers: this.apiHeaders,
-                body: JSON.stringify(body),
+                body: JSON.stringify(fallbackBody),
             });
         }
 
         if (!res.ok) {
             const text = await res.text();
-            console.error(`[SEND MEDIA] Error ${res.status}: ${text}`);
+            const safeText = text
+                .replace(/"data":"[^"]{200,}"/g, '"data":"[REDACTED_BASE64]"')
+                .slice(0, 800);
+            console.error(`[SEND MEDIA] Error ${res.status}: ${safeText}`);
             return null;
         }
 
-        const data = await res.json() as { key?: { id?: string }; id?: string };
-        const msgId = data?.key?.id ?? data?.id ?? null;
+        const data = await res.json() as { key?: { id?: string }; id?: string | { _serialized?: string; id?: string } };
+        const msgId = this.extractSentMessageId(to, data);
 
         console.log(
             `[SEND MEDIA] to=${to} id=${msgId} type=${mimetype} sticker=${isWebpSticker ? "✓" : "no"} in=${(base64.length * 3 / 4 / 1024).toFixed(1)}KB out=${(payloadBase64.length * 3 / 4 / 1024).toFixed(1)}KB normalized=${isWebpSticker && payloadBase64 !== base64 ? "✓" : "no"} caption="${(caption ?? "").slice(0, 50)}"`,
@@ -777,6 +819,9 @@ export class WahaClient {
         if (caption && endpoint !== "/api/sendVoice") {
             body.caption = caption;
         }
+        if (endpoint === "/api/sendVoice") {
+            body.convert = true;
+        }
 
         const res = await fetch(`${this.baseUrl}${endpoint}`, {
             method: "POST",
@@ -790,8 +835,8 @@ export class WahaClient {
             return null;
         }
 
-        const data = await res.json() as { key?: { id?: string }; id?: string };
-        const msgId = data?.key?.id ?? data?.id ?? null;
+        const data = await res.json() as { key?: { id?: string }; id?: string | { _serialized?: string; id?: string } };
+        const msgId = this.extractSentMessageId(to, data);
 
         console.log(
             `[SEND MEDIA URL] to=${to} id=${msgId} url=${url.slice(0, 80)} caption="${(caption ?? "").slice(0, 50)}"`,

@@ -120,6 +120,11 @@ class App {
         },
       );
 
+      // ── Track Telegram users for @mention resolution ─────────
+      this.telegramClient.setOnUserSeenCallback((user) => {
+        this.telegramBridgeService?.recordTelegramUser(user);
+      });
+
       this.telegramClient.start();
       features = [bridgeFeature];
     } else {
@@ -193,7 +198,14 @@ class App {
   }
 
   private setupMiddleware(): void {
-    this.app.use(express.json());
+    const defaultJson = express.json();
+    this.app.use((req, res, next) => {
+      if (req.path === '/internal/bot-message') {
+        next();
+        return;
+      }
+      defaultJson(req, res, next);
+    });
   }
 
   private setupRoutes(): void {
@@ -216,7 +228,7 @@ class App {
 
     this.app.post(
       '/internal/bot-message',
-      express.json({ limit: '50mb' }),
+      express.json({ limit: '75mb' }),
       async (req, res) => {
         const ip = req.ip || req.socket.remoteAddress || '';
         const isLoopback = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';

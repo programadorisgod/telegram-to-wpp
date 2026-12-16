@@ -46,4 +46,7 @@ export interface ITelegramService {
     messageId: number,
     emoji: string,
   ): Promise<boolean>;
+
+  /** Sync known group admins/users from Telegram */
+  syncGroupUsers?(): Promise<number>;
 }

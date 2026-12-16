@@ -1,7 +1,8 @@
+import crypto from "node:crypto";
 import dns from "node:dns";
 import https from "node:https";
 import { Telegraf } from "telegraf";
-import type { TelegramConfig } from "../types";
+import type { TelegramConfig, TelegramUserInfo } from "../types";
 
 // ── Telegram Bot API Allowed Reaction Emojis ─────
 export const TG_ALLOWED_REACTION_EMOJIS = new Set([
@@ -185,20 +186,48 @@ function messageTextAndEntities(
   return { text: "", entities: undefined };
 }
 
+const TRANSIENT_NET_ERRORS = new Set([
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "EPIPE",
+  "ECONNABORTED",
+  "EAI_AGAIN",
+]);
+
+function isTransientNetworkError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const code = (err as NodeJS.ErrnoException).code;
+  if (code && TRANSIENT_NET_ERRORS.has(code)) return true;
+  return /socket hang up|ECONNRESET|ETIMEDOUT/i.test(err.message);
+}
+
+function sanitizeToken(message: string, token: string): string {
+  return token ? message.split(token).join("[REDACTED]") : message;
+}
+
 export class TelegramClient {
   private bot: Telegraf;
   private incomingMediaHandler: IncomingMediaHandler | null = null;
   private agent: https.Agent;
+  private mediaAgent: https.Agent;
 
   constructor(private config: TelegramConfig) {
+    const ipv4Lookup: https.AgentOptions["lookup"] = (hostname, options, callback) => {
+      const cb = typeof options === "function" ? options : callback;
+      const opts = typeof options === "object" ? { ...options, family: 4 } : { family: 4 };
+      dns.lookup(hostname, opts, cb);
+    };
+
     this.agent = new https.Agent({
       keepAlive: true,
       keepAliveMsecs: 20000,
-      lookup: (hostname, options, callback) => {
-        const cb = typeof options === "function" ? options : callback;
-        const opts = typeof options === "object" ? { ...options, family: 4 } : { family: 4 };
-        dns.lookup(hostname, opts, cb);
-      },
+      lookup: ipv4Lookup,
+    });
+    // Use fresh IPv4 sockets for media transfers to avoid stale keep-alive ECONNRESET
+    // and bypass Telegraf's SandwichStream/MultipartStream (broken on Node >=24).
+    this.mediaAgent = new https.Agent({
+      keepAlive: false,
+      lookup: ipv4Lookup,
     });
     this.bot = new Telegraf(config.botToken, {
       telegram: { agent: this.agent },
@@ -217,12 +246,50 @@ export class TelegramClient {
     this.config.onReaction = callback;
   }
 
+  setOnUserSeenCallback(callback: (user: TelegramUserInfo) => void): void {
+    this.config.onUserSeen = callback;
+  }
+
+  private emitUserSeen(
+    user?: { id?: number; is_bot?: boolean; first_name?: string; last_name?: string; username?: string },
+  ): void {
+    if (!user || user.is_bot || !user.id || !this.config.onUserSeen) return;
+    this.config.onUserSeen({
+      id: user.id,
+      firstName: user.first_name || user.username || "Usuario",
+      lastName: user.last_name,
+      username: user.username,
+    });
+  }
+
+  async syncGroupUsers(): Promise<number> {
+    if (!this.config.groupId) return 0;
+    try {
+      const admins = await this.bot.telegram.getChatAdministrators(this.config.groupId);
+      let count = 0;
+      for (const member of admins) {
+        if (!member.user.is_bot) {
+          this.emitUserSeen(member.user);
+          count++;
+        }
+      }
+      return count;
+    } catch (err) {
+      console.warn("[TG] Failed to sync group admins:", err);
+      return 0;
+    }
+  }
+
   start(): void {
     this.bot.on("message", async (ctx) => {
       if (!ctx.message || !ctx.from) return;
 
       // Filter messages from the bot itself
       if (ctx.botInfo && ctx.from.id === ctx.botInfo.id) return;
+
+      if (ctx.chat?.id === this.config.groupId) {
+        this.emitUserSeen(ctx.from);
+      }
 
       // Identify bot senders clearly for WhatsApp
       const fromName = ctx.from.is_bot
@@ -301,7 +368,7 @@ export class TelegramClient {
           ctx.message.audio.mime_type ?? "audio/ogg",
           msgCaption,
           fromName,
-          undefined,
+          ctx.message.audio.file_name,
           undefined,
           replyTo,
           messageId,
@@ -456,6 +523,8 @@ export class TelegramClient {
         if (!ctx.chat || ctx.chat.id !== this.config.groupId) return;
         if (ctx.messageReaction.user?.is_bot) return;
 
+        this.emitUserSeen(ctx.messageReaction.user);
+
         const messageId = ctx.messageReaction.message_id;
         const newReactions = ctx.messageReaction.new_reaction || [];
         const emojiReaction = newReactions.find((r: any) => r.type === "emoji");
@@ -474,10 +543,15 @@ export class TelegramClient {
 
     const launchWithRetry = async (attempt = 1): Promise<void> => {
       try {
-        await this.bot.launch({
-          allowedUpdates: ["message", "edited_message", "message_reaction"],
-        });
-        console.log("[TG] Bot launched successfully");
+        await this.bot.launch(
+          {
+            allowedUpdates: ["message", "edited_message", "message_reaction"],
+          },
+          () => {
+            console.log("[TG] Bot launched successfully");
+            void this.syncGroupUsers();
+          },
+        );
       } catch (err: any) {
         const delay = Math.min(attempt * 5000, 30000);
         console.error(
@@ -490,19 +564,22 @@ export class TelegramClient {
     launchWithRetry();
   }
 
-  private downloadBuffer(url: string): Promise<Buffer> {
+  private downloadBufferOnce(url: string, redirectsLeft = 5): Promise<Buffer> {
     return new Promise((resolve, reject) => {
-      https
-        .get(url, { agent: this.agent }, (res) => {
+      const req = https
+        .get(url, { agent: this.mediaAgent, timeout: 30_000 }, (res) => {
           if (
             res.statusCode &&
             res.statusCode >= 300 &&
             res.statusCode < 400 &&
-            res.headers.location
+            res.headers.location &&
+            redirectsLeft > 0
           ) {
-            return this.downloadBuffer(res.headers.location).then(resolve, reject);
+            res.resume();
+            return this.downloadBufferOnce(res.headers.location, redirectsLeft - 1).then(resolve, reject);
           }
           if (res.statusCode && res.statusCode >= 400) {
+            res.resume();
             return reject(new Error(`Failed to download: status ${res.statusCode}`));
           }
           const chunks: Buffer[] = [];
@@ -510,8 +587,28 @@ export class TelegramClient {
           res.on("end", () => resolve(Buffer.concat(chunks)));
           res.on("error", reject);
         })
+        .on("timeout", () => {
+          req.destroy(new Error("Download request timed out"));
+        })
         .on("error", reject);
     });
+  }
+
+  private async downloadBuffer(url: string, maxAttempts = 3): Promise<Buffer> {
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        return await this.downloadBufferOnce(url);
+      } catch (err) {
+        lastErr = err;
+        if (attempt < maxAttempts && isTransientNetworkError(err)) {
+          await new Promise((r) => setTimeout(r, attempt * 500));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
   }
 
   private async handleIncomingFile(
@@ -533,7 +630,8 @@ export class TelegramClient {
         await this.incomingMediaHandler(base64, mimetype, caption, fromName, fileName, isSticker, replyTo, messageId);
       }
     } catch (err) {
-      console.error("[TG MEDIA] Error downloading incoming media:", err);
+      const msg = err instanceof Error ? sanitizeToken(err.message, this.config.botToken) : String(err);
+      console.error(`[TG MEDIA] Error downloading incoming media (${mimetype}): ${msg}`);
     }
   }
 
@@ -561,23 +659,131 @@ export class TelegramClient {
     }
   }
 
+  /**
+   * Sends a multipart/form-data request directly over node:https with an explicit
+   * Content-Length buffer, bypassing Telegraf's SandwichStream/MultipartStream
+   * (whose single-read 'readable' handler stalls on Node >=24).
+   */
+  private sendMultipartOnce(
+    method: string,
+    fields: Record<string, string | number | undefined>,
+    file: { field: string; buffer: Buffer; filename: string; contentType: string },
+  ): Promise<number> {
+    const boundary = `----AgyFormBoundary${crypto.randomBytes(16).toString("hex")}`;
+    const safeFilename = file.filename.replace(/["\r\n]/g, "_");
+    const parts: Buffer[] = [];
+
+    for (const [key, value] of Object.entries(fields)) {
+      if (value === undefined || value === null) continue;
+      parts.push(
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${String(value)}\r\n`,
+          "utf8",
+        ),
+      );
+    }
+
+    parts.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="${file.field}"; filename="${safeFilename}"\r\nContent-Type: ${file.contentType}\r\n\r\n`,
+        "utf8",
+      ),
+    );
+    parts.push(file.buffer);
+    parts.push(Buffer.from(`\r\n--${boundary}--\r\n`, "utf8"));
+
+    const body = Buffer.concat(parts);
+
+    return new Promise((resolve, reject) => {
+      const req = https.request(
+        {
+          hostname: "api.telegram.org",
+          port: 443,
+          path: `/bot${this.config.botToken}/${method}`,
+          method: "POST",
+          agent: this.mediaAgent,
+          timeout: 120_000,
+          headers: {
+            "Content-Type": `multipart/form-data; boundary=${boundary}`,
+            "Content-Length": body.length,
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk) => chunks.push(chunk));
+          res.on("end", () => {
+            const raw = Buffer.concat(chunks).toString("utf8");
+            let parsed: { ok?: boolean; result?: { message_id?: number }; description?: string; error_code?: number };
+            try {
+              parsed = JSON.parse(raw);
+            } catch {
+              return reject(new Error(`Telegram ${method} HTTP ${res.statusCode}: ${raw.slice(0, 200)}`));
+            }
+            if (!parsed.ok || typeof parsed.result?.message_id !== "number") {
+              return reject(
+                new Error(
+                  `Telegram ${method} failed (${parsed.error_code ?? res.statusCode}): ${parsed.description ?? raw.slice(0, 200)}`,
+                ),
+              );
+            }
+            resolve(parsed.result.message_id);
+          });
+          res.on("error", reject);
+        },
+      );
+
+      req.on("timeout", () => {
+        req.destroy(new Error(`Telegram ${method} request timed out`));
+      });
+      req.on("error", reject);
+      req.end(body);
+    });
+  }
+
+  private async sendMediaRequest(
+    method: string,
+    fields: Record<string, string | number | undefined>,
+    file: { field: string; buffer: Buffer; filename: string; contentType: string },
+    maxAttempts = 2,
+  ): Promise<number> {
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        return await this.sendMultipartOnce(method, fields, file);
+      } catch (err) {
+        lastErr = err;
+        if (attempt < maxAttempts && isTransientNetworkError(err)) {
+          await new Promise((r) => setTimeout(r, 500 * attempt));
+          continue;
+        }
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const safeMsg = sanitizeToken(rawMsg, this.config.botToken);
+        console.error(`[TG SEND] Error in ${method}: ${safeMsg}`);
+        throw new Error(`Telegram ${method} failed: ${safeMsg}`);
+      }
+    }
+    throw lastErr;
+  }
+
   async sendPhoto(
     chatId: number,
     base64: string,
     caption?: string,
   ): Promise<number | null> {
-    try {
-      const buffer = Buffer.from(base64, "base64");
-      const res = await this.bot.telegram.sendPhoto(
-        chatId,
-        { source: buffer },
-        caption ? { caption, parse_mode: "HTML" } : undefined,
-      );
-      return res.message_id;
-    } catch (err) {
-      console.error("[TG SEND] Error sending photo:", err);
-      return null;
-    }
+    return this.sendMediaRequest(
+      "sendPhoto",
+      {
+        chat_id: chatId,
+        caption,
+        parse_mode: caption ? "HTML" : undefined,
+      },
+      {
+        field: "photo",
+        buffer: Buffer.from(base64, "base64"),
+        filename: "photo.jpg",
+        contentType: "image/jpeg",
+      },
+    );
   }
 
   async sendAudio(
@@ -585,18 +791,20 @@ export class TelegramClient {
     base64: string,
     caption?: string,
   ): Promise<number | null> {
-    const buffer = Buffer.from(base64, "base64");
-    try {
-      const res = await this.bot.telegram.sendAudio(
-        chatId,
-        { source: buffer, filename: "audio.ogg" },
-        caption ? { caption, parse_mode: "HTML" } : undefined,
-      );
-      return res.message_id;
-    } catch (err) {
-      console.error("[TG SEND] Error sending audio:", err);
-      throw new Error(`Telegram sendAudio failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
+    return this.sendMediaRequest(
+      "sendAudio",
+      {
+        chat_id: chatId,
+        caption,
+        parse_mode: caption ? "HTML" : undefined,
+      },
+      {
+        field: "audio",
+        buffer: Buffer.from(base64, "base64"),
+        filename: "audio.ogg",
+        contentType: "audio/ogg",
+      },
+    );
   }
 
   async sendVoice(
@@ -604,18 +812,19 @@ export class TelegramClient {
     base64: string,
     duration?: number,
   ): Promise<number | null> {
-    const buffer = Buffer.from(base64, "base64");
-    try {
-      const res = await this.bot.telegram.sendVoice(
-        chatId,
-        { source: buffer, filename: "voice.opus" },
-        duration ? { duration } : undefined,
-      );
-      return res.message_id;
-    } catch (err) {
-      console.error("[TG SEND] Error sending voice:", err);
-      throw new Error(`Telegram sendVoice failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
+    return this.sendMediaRequest(
+      "sendVoice",
+      {
+        chat_id: chatId,
+        duration: duration && duration > 0 ? duration : undefined,
+      },
+      {
+        field: "voice",
+        buffer: Buffer.from(base64, "base64"),
+        filename: "voice.ogg",
+        contentType: "audio/ogg",
+      },
+    );
   }
 
   async sendVideo(
@@ -623,32 +832,33 @@ export class TelegramClient {
     base64: string,
     caption?: string,
   ): Promise<number | null> {
-    try {
-      const buffer = Buffer.from(base64, "base64");
-      const res = await this.bot.telegram.sendVideo(
-        chatId,
-        { source: buffer },
-        caption ? { caption, parse_mode: "HTML" } : undefined,
-      );
-      return res.message_id;
-    } catch (err) {
-      console.error("[TG SEND] Error sending video:", err);
-      return null;
-    }
+    return this.sendMediaRequest(
+      "sendVideo",
+      {
+        chat_id: chatId,
+        caption,
+        parse_mode: caption ? "HTML" : undefined,
+      },
+      {
+        field: "video",
+        buffer: Buffer.from(base64, "base64"),
+        filename: "video.mp4",
+        contentType: "video/mp4",
+      },
+    );
   }
 
   async sendSticker(chatId: number, base64: string): Promise<number | null> {
-    try {
-      const buffer = Buffer.from(base64, "base64");
-      const res = await this.bot.telegram.sendSticker(
-        chatId,
-        { source: buffer, filename: "sticker.webp" },
-      );
-      return res.message_id;
-    } catch (err) {
-      console.error("[TG SEND] Error sending sticker:", err);
-      return null;
-    }
+    return this.sendMediaRequest(
+      "sendSticker",
+      { chat_id: chatId },
+      {
+        field: "sticker",
+        buffer: Buffer.from(base64, "base64"),
+        filename: "sticker.webp",
+        contentType: "image/webp",
+      },
+    );
   }
 
   async sendDocument(
@@ -657,18 +867,20 @@ export class TelegramClient {
     caption?: string,
     fileName?: string,
   ): Promise<number | null> {
-    try {
-      const buffer = Buffer.from(base64, "base64");
-      const res = await this.bot.telegram.sendDocument(
-        chatId,
-        { source: buffer, filename: fileName },
-        caption ? { caption, parse_mode: "HTML" } : undefined,
-      );
-      return res.message_id;
-    } catch (err) {
-      console.error("[TG SEND] Error sending document:", err);
-      return null;
-    }
+    return this.sendMediaRequest(
+      "sendDocument",
+      {
+        chat_id: chatId,
+        caption,
+        parse_mode: caption ? "HTML" : undefined,
+      },
+      {
+        field: "document",
+        buffer: Buffer.from(base64, "base64"),
+        filename: fileName || "document",
+        contentType: "application/octet-stream",
+      },
+    );
   }
 
   async setMessageReaction(

@@ -60,4 +60,8 @@ export class BridgeTelegramService implements ITelegramService {
   ): Promise<boolean> {
     return await this.client.setMessageReaction(chatId, messageId, emoji);
   }
+
+  async syncGroupUsers(): Promise<number> {
+    return await this.client.syncGroupUsers();
+  }
 }

@@ -1,16 +1,18 @@
 import { IWhatsAppService } from "@task-bot/whatsapp-core";
-import { ITelegramService } from "@task-bot/telegram-core";
+import { ITelegramService, type TelegramUserInfo } from "@task-bot/telegram-core";
 import { getUserName } from "../../infrastructure/config/userMapping.js";
 import { env } from "../../infrastructure/config/env.js";
 import { htmlToWppMarkdown, wppMarkdownToHtml } from "./MarkdownConverter.js";
 import type { ConversationStateMachine } from "../../interface/whatsapp/ConversationStateMachine.js";
 import { BridgeMessageTracker } from "./BridgeMessageTracker.js";
+import { TelegramUserDirectory } from "./TelegramUserDirectory.js";
 
 export class TelegramBridgeService {
   /** sender → last activity timestamp */
   private activeSessions: Map<string, number> = new Map();
   private readonly sessionTtlMs: number;
   private tracker: BridgeMessageTracker;
+  private userDirectory: TelegramUserDirectory;
 
   constructor(
     private whatsappService: IWhatsAppService,
@@ -18,9 +20,84 @@ export class TelegramBridgeService {
     private groupId: number,
     private stateMachine?: ConversationStateMachine,
     tracker?: BridgeMessageTracker,
+    userDirectory?: TelegramUserDirectory,
   ) {
     this.sessionTtlMs = env.TTL_CACHE_SESSIONS; // 15 min default
     this.tracker = tracker ?? new BridgeMessageTracker();
+    this.userDirectory = userDirectory ?? new TelegramUserDirectory();
+  }
+
+  recordTelegramUser(user: TelegramUserInfo): void {
+    this.userDirectory.upsertFromTelegram(user);
+  }
+
+  async handleLocalBridgeCommand(sender: string, rawText: string): Promise<boolean> {
+    const trimmed = rawText.trim();
+    const lower = trimmed.toLowerCase();
+
+    if (
+      lower === "@usuarios" ||
+      lower === "!usuarios" ||
+      lower === "@menciones" ||
+      lower === "!menciones" ||
+      lower === "@?" ||
+      lower === "?usuarios"
+    ) {
+      await this.telegramService.syncGroupUsers?.();
+      await this.whatsappService.sendMessage(
+        sender,
+        this.userDirectory.formatDirectoryForWhatsApp(),
+      );
+      return true;
+    }
+
+    if (lower === "!alias" || lower === "@alias") {
+      await this.whatsappService.sendMessage(
+        sender,
+        [
+          "ℹ️ *Uso de alias:*",
+          "`!alias <nombre_corto> @username_telegram`",
+          "Ejemplo: `!alias kadir @kadir.dev`",
+          "",
+          "Para eliminar uno: `!delalias <nombre_corto>`",
+        ].join("\n"),
+      );
+      return true;
+    }
+
+    const aliasMatch = trimmed.match(/^(?:!|@)alias\s+(\S+)\s+(.+)$/i);
+    if (aliasMatch) {
+      const [, rawAlias, rawTarget] = aliasMatch;
+      const result = this.userDirectory.setAlias(rawAlias, rawTarget);
+      if (!result.ok) {
+        await this.whatsappService.sendMessage(sender, `⚠️ ${result.reason}`);
+        return true;
+      }
+
+      const displayName = this.userDirectory.getDisplayName(result.user);
+      const targetInfo = result.user.username
+        ? `@${result.user.username}`
+        : `${displayName} (mención por ID)`;
+      await this.whatsappService.sendMessage(
+        sender,
+        `✅ Alias \`@${result.alias}\` guardado para *${displayName}* → _${targetInfo}_`,
+      );
+      return true;
+    }
+
+    const delAliasMatch = trimmed.match(/^(?:!|@)(?:delalias|unalias)\s+(\S+)$/i);
+    if (delAliasMatch) {
+      const removed = this.userDirectory.removeAlias(delAliasMatch[1]);
+      await this.whatsappService.sendMessage(
+        sender,
+        removed
+          ? `🗑️ Alias \`@${delAliasMatch[1].replace(/^@+/, "")}\` eliminado.`
+          : `⚠️ No existe el alias \`@${delAliasMatch[1].replace(/^@+/, "")}\`.`,
+      );
+      return true;
+    }
+
+    return false;
   }
 
   private escapeHtml(text: string): string {
@@ -232,7 +309,9 @@ export class TelegramBridgeService {
     this.touchSession(sender);
     const userName = this.escapeHtml(getUserName(sender));
     const isCommand = text.trim().startsWith("/");
-    const convertedText = wppMarkdownToHtml(this.escapeHtml(text));
+    const convertedText = this.userDirectory.resolveHtmlMentions(
+      wppMarkdownToHtml(this.escapeHtml(text)),
+    );
     let commandText = convertedText;
     if (isCommand) {
       // If the command doesn't have an explicit @bot mention, address it to @TeamCodersBot
@@ -342,7 +421,10 @@ export class TelegramBridgeService {
 
     const userName = this.escapeHtml(getUserName(sender));
     const isCommand = caption ? caption.trim().startsWith("/") : false;
-    let commandCaption = caption ? wppMarkdownToHtml(this.escapeHtml(caption)) : "";
+    const convertedCaption = caption
+      ? this.userDirectory.resolveHtmlMentions(wppMarkdownToHtml(this.escapeHtml(caption)))
+      : "";
+    let commandCaption = convertedCaption;
     if (isCommand) {
       const firstWord = commandCaption.split(/\s+/)[0];
       if (!firstWord.includes("@")) {
@@ -353,7 +435,7 @@ export class TelegramBridgeService {
     const userLine = caption
       ? isCommand
         ? `${commandCaption}\n\n👤 <i>${userName}</i>`
-        : `<b>${userName}:</b> ${wppMarkdownToHtml(this.escapeHtml(caption))}`
+        : `<b>${userName}:</b> ${convertedCaption}`
       : `<b>${userName}:</b> Message`;
 
     let captionWithUser: string;
@@ -414,6 +496,10 @@ export class TelegramBridgeService {
         captionWithUser,
         fileName,
       );
+    }
+
+    if (!tgMsgId) {
+      throw new Error("Telegram did not return a message ID for media upload");
     }
 
     // ── Echo media to the other active bridge users ──────────
@@ -620,6 +706,7 @@ export class TelegramBridgeService {
           id: this.hashString(sender),
           is_bot: false,
           first_name: getUserName(sender),
+          username: getUserName(sender),
         },
         text: cleanText,
         entities: cmdLength > 1 ? [{ type: "bot_command", offset: 0, length: cmdLength }] : [],
