@@ -109,6 +109,39 @@ class App {
         },
       );
 
+      // ── Set TG → WPP location forwarding ─────────────────────
+      this.telegramClient.setOnLocationCallback(
+        async (location, fromName, replyTo, messageId) => {
+          try {
+            await this.telegramBridgeService!.sendLocationToWhatsApp(location, fromName, replyTo, messageId);
+          } catch (err) {
+            logger.error({ fromName, err }, "Error forwarding location TG→WPP");
+          }
+        },
+      );
+
+      // ── Set TG → WPP contact forwarding ──────────────────────
+      this.telegramClient.setOnContactCallback(
+        async (contact, fromName, replyTo, messageId) => {
+          try {
+            await this.telegramBridgeService!.sendContactToWhatsApp(contact, fromName, replyTo, messageId);
+          } catch (err) {
+            logger.error({ fromName, err }, "Error forwarding contact TG→WPP");
+          }
+        },
+      );
+
+      // ── Set TG → WPP message edit forwarding ─────────────────
+      this.telegramClient.setOnEditedMessageCallback(
+        async (text: string, fromName: string, messageId: number, isMediaCaption: boolean) => {
+          try {
+            await this.telegramBridgeService!.handleTelegramEdit(messageId, text, fromName, isMediaCaption);
+          } catch (err) {
+            logger.error({ messageId, fromName, err }, "Error forwarding edit TG→WPP");
+          }
+        },
+      );
+
       // ── Set TG → WPP reaction forwarding ─────────────────────
       this.telegramClient.setOnReactionCallback(
         async (messageId: number, emoji: string, fromName: string) => {
@@ -167,6 +200,80 @@ class App {
           } catch (sendErr) {
             console.error("[MEDIA_ERROR] Failed to send error notification:", sendErr);
           }
+        }
+      },
+    );
+
+    // ── Universal incoming WPP location handler ──────────────
+    this.wahaClient.setIncomingLocationHandler(
+      async (location, sender, replyContext, messageId) => {
+        try {
+          if (this.telegramBridgeService?.isActive(sender)) {
+            this.stateMachine.setState(sender, { context: "bridge::active", data: {} });
+            await this.telegramBridgeService.sendLocationToTelegram(
+              sender, location, replyContext, messageId,
+            );
+            if (messageId) {
+              await this.whatsappService.sendReaction(messageId, "✅");
+            }
+          } else {
+            await this.whatsappService.sendMessage(
+              sender,
+              "📨 Envia un mensaje para activar el bridge antes de compartir ubicaciones.",
+            );
+          }
+        } catch (err) {
+          logger.error({ sender, err }, "Error forwarding location WPP→TG");
+        }
+      },
+    );
+
+    // ── Universal incoming WPP contact/vCard handler ─────────
+    this.wahaClient.setIncomingContactsHandler(
+      async (contacts, sender, replyContext, messageId) => {
+        try {
+          if (this.telegramBridgeService?.isActive(sender)) {
+            this.stateMachine.setState(sender, { context: "bridge::active", data: {} });
+            await this.telegramBridgeService.sendContactsToTelegram(
+              sender, contacts, replyContext, messageId,
+            );
+            if (messageId) {
+              await this.whatsappService.sendReaction(messageId, "✅");
+            }
+          } else {
+            await this.whatsappService.sendMessage(
+              sender,
+              "📨 Envia un mensaje para activar el bridge antes de compartir contactos.",
+            );
+          }
+        } catch (err) {
+          logger.error({ sender, err }, "Error forwarding contact WPP→TG");
+        }
+      },
+    );
+
+    // ── Universal incoming WPP message edit handler ──────────
+    this.wahaClient.setOnMessageEditedCallback(
+      async (messageId: string, newBody: string, sender: string) => {
+        try {
+          if (this.telegramBridgeService) {
+            await this.telegramBridgeService.handleWhatsAppEdit(messageId, newBody, sender);
+          }
+        } catch (err) {
+          logger.error({ messageId, sender, err }, "Error forwarding edit WPP→TG");
+        }
+      },
+    );
+
+    // ── Universal incoming WPP message revoke handler ────────
+    this.wahaClient.setOnMessageRevokedCallback(
+      async (messageId: string, sender: string) => {
+        try {
+          if (this.telegramBridgeService) {
+            await this.telegramBridgeService.handleWhatsAppRevoke(messageId, sender);
+          }
+        } catch (err) {
+          logger.error({ messageId, sender, err }, "Error forwarding revoke WPP→TG");
         }
       },
     );
@@ -237,11 +344,16 @@ class App {
           return;
         }
 
-        const { fromName, text, media, tgMessageId, replyTo } = req.body ?? {};
+        const { fromName, text, media, tgMessageId, replyTo, skipHtmlConversion, targetWppId } = req.body ?? {};
         if (!fromName || (!text && !media)) {
           res.status(400).json({ error: 'Missing fromName or text/media' });
           return;
         }
+
+        const forwardOptions = {
+          skipHtmlConversion: Boolean(skipHtmlConversion),
+          targetWppId: typeof targetWppId === 'string' && targetWppId ? targetWppId : undefined,
+        };
 
         try {
           if (this.telegramBridgeService) {
@@ -255,6 +367,7 @@ class App {
                 media.isSticker,
                 replyTo,
                 tgMessageId,
+                forwardOptions,
               );
             } else if (text) {
               await this.telegramBridgeService.sendToWhatsApp(
@@ -262,6 +375,7 @@ class App {
                 fromName,
                 replyTo,
                 tgMessageId,
+                forwardOptions,
               );
             }
           }
@@ -290,14 +404,20 @@ class App {
       });
 
       this.whatsappService.setMessageSender(
-        async (to: string, message: string) => {
-          return await this.wahaClient.sendMessage(to, message);
+        async (to: string, message: string, replyTo?: string) => {
+          return await this.wahaClient.sendMessage(to, message, replyTo);
         },
       );
 
       this.whatsappService.setEditMessageSender(
         async (to: string, messageId: string, content: string) => {
-          await this.wahaClient.editMessage(to, messageId, content);
+          return await this.wahaClient.editMessage(to, messageId, content);
+        },
+      );
+
+      this.whatsappService.setDeleteMessageSender(
+        async (to: string, messageId: string) => {
+          return await this.wahaClient.deleteMessage(to, messageId);
         },
       );
 
@@ -309,8 +429,20 @@ class App {
 
       // ── Media sender: bridge → WhatsApp ──────────────────
       this.whatsappService.setMediaSender(
-        async (to: string, base64: string, mimetype: string, caption?: string, fileName?: string, isSticker?: boolean) => {
-          return await this.wahaClient.sendMedia(to, base64, mimetype, caption, fileName, isSticker);
+        async (to: string, base64: string, mimetype: string, caption?: string, fileName?: string, isSticker?: boolean, replyTo?: string) => {
+          return await this.wahaClient.sendMedia(to, base64, mimetype, caption, fileName, isSticker, replyTo);
+        },
+      );
+
+      this.whatsappService.setLocationSender(
+        async (to, location, replyTo) => {
+          return await this.wahaClient.sendLocation(to, location, replyTo);
+        },
+      );
+
+      this.whatsappService.setContactVcardSender(
+        async (to, contacts, replyTo) => {
+          return await this.wahaClient.sendContactVcard(to, contacts, replyTo);
         },
       );
 

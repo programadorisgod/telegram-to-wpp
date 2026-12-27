@@ -1,10 +1,19 @@
+import { execFile } from "node:child_process";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import crypto from "node:crypto";
+import { promisify } from "node:util";
 import WebSocket from "ws";
 import pLimit from "p-limit";
 
 import type { IMessageHandler, ReplyContext } from "../ports/IMessageHandler.js";
 import type { WhatsAppConfig } from "../types.js";
-import type { IContactSearchResult } from "../ports/IWhatsAppService.js";
+import type { IContactSearchResult, WhatsAppLocationPayload, WhatsAppContactPayload } from "../ports/IWhatsAppService.js";
 import { SimpleTTLCache } from "../utils/SimpleTTLCache.js";
+import { parseVcards, type ParsedVcardContact } from "../utils/vcard.js";
+
+const execFileAsync = promisify(execFile);
 
 export interface QrStatus {
     status: "waiting" | "connected" | "error";
@@ -25,6 +34,20 @@ interface WahaMessagePayload {
     caption?: string;
     duration?: number;
     media?: { mimetype: string; url: string; filename?: string };
+    location?: {
+        latitude?: number;
+        longitude?: number;
+        description?: string;
+        name?: string;
+        address?: string;
+        url?: string;
+        isLive?: boolean;
+    };
+    lat?: number;
+    lng?: number;
+    comment?: string;
+    vCards?: string[];
+    vcard?: { displayName?: string; vcard?: string } | string;
     replyTo?: {
         id?: string;
         participant?: string;
@@ -63,6 +86,62 @@ interface WahaReactionPayload {
     };
 }
 
+interface WahaEditedMessagePayload {
+    id?: { id?: string; _serialized?: string } | string;
+    editedMessageId?: string;
+    from?: string;
+    to?: string;
+    chatId?: string;
+    fromMe?: boolean;
+    body?: string;
+    caption?: string;
+    timestamp?: number;
+    _data?: Record<string, unknown>;
+}
+
+interface WahaRevokedMessageSnapshot {
+    id?: { id?: string; _serialized?: string } | string;
+    from?: string;
+    to?: string;
+    chatId?: string;
+    fromMe?: boolean;
+    _data?: Record<string, unknown>;
+}
+
+interface WahaRevokedMessagePayload {
+    id?: { id?: string; _serialized?: string } | string;
+    revokedMessageId?: string;
+    from?: string;
+    to?: string;
+    chatId?: string;
+    fromMe?: boolean;
+    before?: WahaRevokedMessageSnapshot;
+    after?: WahaRevokedMessageSnapshot;
+    _data?: Record<string, unknown>;
+}
+
+/** WhatsApp MessageAssociation.AssociationType values representing secondary dual-upload media copies */
+const DUAL_UPLOAD_ASSOCIATION_TYPES = new Set<number>([
+    5,  // HD_VIDEO_DUAL_UPLOAD
+    10, // HD_IMAGE_DUAL_UPLOAD
+    12, // MOTION_PHOTO
+    19, // HEVC_VIDEO_DUAL_UPLOAD
+]);
+
+/** WhatsApp ContextInfo.PairedMediaType values representing child variants of an already-sent parent media */
+const CHILD_PAIRED_MEDIA_TYPES = new Set<number>([
+    2,  // HD_VIDEO_CHILD
+    4,  // HD_IMAGE_CHILD
+    6,  // MOTION_PHOTO_CHILD
+    8,  // HEVC_VIDEO_CHILD
+    10, // AV1_VIDEO_CHILD
+    12, // STREAMED_VIDEO_CHILD
+    13, // ORIGINAL_VIDEO_CHILD
+    14, // ORIGINAL_IMAGE_CHILD
+    15, // STREAMED_HEVC_VIDEO_CHILD
+    16, // AVIF_IMAGE_CHILD
+]);
+
 export class WahaClient {
     private baseUrl: string;
     private apiKey: string;
@@ -71,12 +150,16 @@ export class WahaClient {
     private messageHandler: IMessageHandler | null = null;
     private onConnectedCallback: ((number: string) => void) | null = null;
     private onReactionCallback: ((messageId: string, emoji: string, sender: string) => void) | null = null;
+    private onMessageEditedCallback: ((messageId: string, newBody: string, sender: string) => void | Promise<void>) | null = null;
+    private onMessageRevokedCallback: ((messageId: string, sender: string) => void | Promise<void>) | null = null;
     private connectedNumber: string | null = null;
 
     private processedMessageIds: SimpleTTLCache<string, true>;
     private recentBodies: SimpleTTLCache<string, number>;
     private recentSends: SimpleTTLCache<string, number>;
     private sentMessages: SimpleTTLCache<string, string>;
+    private recentEdits: SimpleTTLCache<string, number>;
+    private processedRevokes: SimpleTTLCache<string, true>;
 
     private readonly DEDUP_WINDOW_MS = 500;
     private readonly SEND_DEDUP_WINDOW_MS = 2000;
@@ -94,6 +177,12 @@ export class WahaClient {
 
     private incomingMediaHandler:
         | ((base64: string, mimetype: string, sender: string, caption?: string, fileName?: string, durationSeconds?: number, isSticker?: boolean, replyContext?: ReplyContext, messageId?: string) => Promise<void>)
+        | null = null;
+    private incomingLocationHandler:
+        | ((location: WhatsAppLocationPayload, sender: string, replyContext?: ReplyContext, messageId?: string) => Promise<void>)
+        | null = null;
+    private incomingContactsHandler:
+        | ((contacts: ParsedVcardContact[], sender: string, replyContext?: ReplyContext, messageId?: string) => Promise<void>)
         | null = null;
 
     private ws: WebSocket | null = null;
@@ -113,6 +202,8 @@ export class WahaClient {
         this.recentBodies = new SimpleTTLCache(ttl, max);
         this.recentSends = new SimpleTTLCache(ttl, max);
         this.sentMessages = new SimpleTTLCache(ttl, max);
+        this.recentEdits = new SimpleTTLCache(ttl, max);
+        this.processedRevokes = new SimpleTTLCache(ttl, max);
         this.senderQueues = new SimpleTTLCache(ttl, max);
         this.contactsCacheTtlMs = config.contactsCacheTtlMs ?? 300_000;
         this.globalLimiter = pLimit(config.concurrency ?? 3);
@@ -284,6 +375,12 @@ export class WahaClient {
             case "message.reaction":
                 this.handleIncomingReaction(payload as WahaReactionPayload);
                 break;
+            case "message.edited":
+                this.handleIncomingEdit(payload as WahaEditedMessagePayload);
+                break;
+            case "message.revoked":
+                this.handleIncomingRevoke(payload as WahaRevokedMessagePayload);
+                break;
         }
     }
 
@@ -333,12 +430,61 @@ export class WahaClient {
         }
     }
 
-    private getMsgId(msg: WahaMessagePayload): string | undefined {
-        if (typeof msg.id === "string") return msg.id;
-        if (msg.id && typeof msg.id === "object") {
-            return (msg.id as { _serialized?: string; id?: string })._serialized || (msg.id as { _serialized?: string; id?: string }).id;
+    private getIdString(
+        rawId?: { id?: string; _serialized?: string } | string,
+    ): string | undefined {
+        if (typeof rawId === "string") return rawId || undefined;
+        if (rawId && typeof rawId === "object") {
+            return rawId._serialized || rawId.id || undefined;
         }
         return undefined;
+    }
+
+    private getMsgId(msg: WahaMessagePayload): string | undefined {
+        return this.getIdString(msg.id);
+    }
+
+    private getDualUploadChildInfo(msg: WahaMessagePayload): {
+        associationType?: number;
+        pairedMediaType?: number;
+        parentId?: string;
+    } | null {
+        const data = msg._data as Record<string, unknown> | undefined;
+        const message = data?.Message as Record<string, unknown> | undefined;
+        if (!message) return null;
+
+        const msgContextInfo = message.messageContextInfo as Record<string, unknown> | undefined;
+        const association = msgContextInfo?.messageAssociation as Record<string, unknown> | undefined;
+        const associationType = typeof association?.associationType === "number"
+            ? association.associationType
+            : undefined;
+        const parentMessageKey = association?.parentMessageKey as Record<string, unknown> | undefined;
+        const parentId = typeof parentMessageKey?.ID === "string"
+            ? parentMessageKey.ID
+            : undefined;
+
+        const associatedChild = message.associatedChildMessage as Record<string, unknown> | undefined;
+        const childMessage = associatedChild?.message as Record<string, unknown> | undefined;
+        let pairedMediaType: number | undefined;
+        if (childMessage) {
+            for (const key of ["imageMessage", "videoMessage", "documentMessage"] as const) {
+                const mediaObj = childMessage[key] as Record<string, unknown> | undefined;
+                const contextInfo = mediaObj?.contextInfo as Record<string, unknown> | undefined;
+                if (typeof contextInfo?.pairedMediaType === "number") {
+                    pairedMediaType = contextInfo.pairedMediaType;
+                    break;
+                }
+            }
+        }
+
+        if (
+            (associationType !== undefined && DUAL_UPLOAD_ASSOCIATION_TYPES.has(associationType)) ||
+            (pairedMediaType !== undefined && CHILD_PAIRED_MEDIA_TYPES.has(pairedMediaType))
+        ) {
+            return { associationType, pairedMediaType, parentId };
+        }
+
+        return null;
     }
 
     private async handleIncomingWahaMessage(msg: WahaMessagePayload): Promise<void> {
@@ -357,7 +503,52 @@ export class WahaClient {
             return;
         }
 
+        // WhatsApp dual-upload sends an SD parent message followed by an associated HD child
+        // (e.g. associationType=10 HD_IMAGE_DUAL_UPLOAD, pairedMediaType=4). Skip the child copy.
+        const dualUploadInfo = this.getDualUploadChildInfo(msg);
+        if (dualUploadInfo) {
+            if (msgId) {
+                this.processedMessageIds.set(msgId, true);
+            }
+            console.log(
+                `[DUAL_UPLOAD] Skip paired media child ${msgId || "unknown"} (assocType=${dualUploadInfo.associationType ?? "none"}, pairedMediaType=${dualUploadInfo.pairedMediaType ?? "none"}, parent=${dualUploadInfo.parentId || "unknown"})`,
+            );
+            return;
+        }
+
         const body = (msg.body || "").trim();
+
+        // ── Location / Live Location detection (runs before empty-body skip!) ──
+        const location = this.extractLocation(msg);
+        if (location) {
+            if (msgId) {
+                this.processedMessageIds.set(msgId, true);
+            }
+            const replyContext = (msg.hasQuotedMsg || msg.replyTo?.body || msg.replyTo?.id)
+                ? this.extractReplyContext(msg)
+                : undefined;
+            console.log(`[LOCATION] De: ${msg.from} lat=${location.latitude} lng=${location.longitude} live=${Boolean(location.isLive)} title="${location.title ?? ""}"`);
+            if (this.incomingLocationHandler) {
+                await this.incomingLocationHandler(location, msg.from, replyContext, msgId);
+                return;
+            }
+        }
+
+        // ── Contact / vCard detection (runs before plain-text fallback!) ──
+        const contacts = this.extractContacts(msg);
+        if (contacts.length > 0) {
+            if (msgId) {
+                this.processedMessageIds.set(msgId, true);
+            }
+            const replyContext = (msg.hasQuotedMsg || msg.replyTo?.body || msg.replyTo?.id)
+                ? this.extractReplyContext(msg)
+                : undefined;
+            console.log(`[VCARD] De: ${msg.from} count=${contacts.length} names="${contacts.map(c => c.fullName).join(", ")}"`);
+            if (this.incomingContactsHandler) {
+                await this.incomingContactsHandler(contacts, msg.from, replyContext, msgId);
+                return;
+            }
+        }
 
         if (!body && msg.hasMedia) {
             console.log(`[MEDIA] Detected ${msg.type} from ${msg.from}`);
@@ -395,7 +586,7 @@ export class WahaClient {
         }
 
         let replyContext: ReplyContext | undefined;
-        if (msg.hasQuotedMsg || msg.replyTo?.body) {
+        if (msg.hasQuotedMsg || msg.replyTo?.body || msg.replyTo?.id) {
             replyContext = this.extractReplyContext(msg);
         }
 
@@ -411,21 +602,35 @@ export class WahaClient {
         );
     }
 
+    private getQuotedMediaFallback(mimetype?: string | null): string {
+        if (!mimetype) return "📎";
+        if (mimetype === "image/webp") return "🎨";
+        if (mimetype.startsWith("image/")) return "📷";
+        if (mimetype.startsWith("video/")) return "🎥";
+        if (mimetype.startsWith("audio/")) return "🎵";
+        return "📄";
+    }
+
     private extractReplyContext(msg: WahaMessagePayload): ReplyContext | undefined {
         try {
             // GOWS exposes the quoted message in the top-level `replyTo` field (WAHA docs).
-            if (msg.replyTo?.body) {
+            if (msg.replyTo && (msg.replyTo.body || msg.replyTo.id)) {
+                const fallback = msg.replyTo.hasMedia
+                    ? this.getQuotedMediaFallback(msg.replyTo.media?.mimetype)
+                    : "";
                 return {
-                    text: msg.replyTo.body,
+                    id: msg.replyTo.id,
+                    text: msg.replyTo.body || fallback,
                     from: msg.replyTo.participant,
                 };
             }
             // WEBJS/WPP engines expose it under `_data.quotedMessage`.
             const quoted = (msg._data as Record<string, unknown>)?.quotedMessage as
-                | { body?: string; from?: string }
+                | { id?: string; body?: string; from?: string }
                 | undefined;
             if (quoted) {
                 return {
+                    id: quoted.id,
                     text: quoted.body || this.mediaFallbackText("text"),
                     from: quoted.from,
                 };
@@ -438,7 +643,7 @@ export class WahaClient {
 
     private async processMediaMessage(msg: WahaMessagePayload, caption?: string): Promise<void> {
         let replyContext: ReplyContext | undefined;
-        if (msg.hasQuotedMsg || msg.replyTo?.body) {
+        if (msg.hasQuotedMsg || msg.replyTo?.body || msg.replyTo?.id) {
             replyContext = this.extractReplyContext(msg);
         }
 
@@ -524,14 +729,270 @@ export class WahaClient {
         this.onConnectedCallback = callback;
     }
 
+    private extractLocation(msg: WahaMessagePayload): WhatsAppLocationPayload | null {
+        // 1. Normalized top-level WAHA `location` object
+        if (
+            msg.location &&
+            typeof msg.location.latitude === "number" &&
+            typeof msg.location.longitude === "number"
+        ) {
+            return {
+                latitude: msg.location.latitude,
+                longitude: msg.location.longitude,
+                title: msg.location.name || msg.location.description || undefined,
+                address: msg.location.address || undefined,
+                url: msg.location.url || undefined,
+                isLive: Boolean(msg.location.isLive || msg.type === "livelocation" || msg.type === "live_location"),
+            };
+        }
+
+        // 2. GOWS / whatsmeow raw protobuf structure under `_data.Message`
+        const rawMessage = (msg._data as Record<string, unknown> | undefined)?.Message as Record<string, unknown> | undefined;
+        if (rawMessage) {
+            const locMsg = rawMessage.locationMessage as Record<string, unknown> | undefined;
+            if (
+                locMsg &&
+                typeof locMsg.degreesLatitude === "number" &&
+                typeof locMsg.degreesLongitude === "number"
+            ) {
+                return {
+                    latitude: locMsg.degreesLatitude,
+                    longitude: locMsg.degreesLongitude,
+                    title: (typeof locMsg.name === "string" && locMsg.name) || (typeof locMsg.comment === "string" && locMsg.comment) || undefined,
+                    address: (typeof locMsg.address === "string" && locMsg.address) || undefined,
+                    url: (typeof locMsg.URL === "string" && locMsg.URL) || undefined,
+                    isLive: false,
+                };
+            }
+
+            const liveMsg = rawMessage.liveLocationMessage as Record<string, unknown> | undefined;
+            if (
+                liveMsg &&
+                typeof liveMsg.degreesLatitude === "number" &&
+                typeof liveMsg.degreesLongitude === "number"
+            ) {
+                return {
+                    latitude: liveMsg.degreesLatitude,
+                    longitude: liveMsg.degreesLongitude,
+                    title: (typeof liveMsg.caption === "string" && liveMsg.caption) || undefined,
+                    isLive: true,
+                };
+            }
+        }
+
+        // 3. Legacy flat live-location shape
+        if (typeof msg.lat === "number" && typeof msg.lng === "number") {
+            return {
+                latitude: msg.lat,
+                longitude: msg.lng,
+                title: msg.comment || msg.body || undefined,
+                isLive: msg.type === "livelocation" || msg.type === "live_location",
+            };
+        }
+
+        return null;
+    }
+
+    private extractContacts(msg: WahaMessagePayload): ParsedVcardContact[] {
+        const entries: Array<{ vcard: string; displayName?: string }> = [];
+
+        // 1. Top-level vCards array (multi_vcard)
+        if (Array.isArray(msg.vCards) && msg.vCards.length > 0) {
+            for (const v of msg.vCards) {
+                if (typeof v === "string" && v.trim()) entries.push({ vcard: v });
+            }
+        }
+
+        // 2. Top-level vcard field
+        if (entries.length === 0 && msg.vcard) {
+            if (typeof msg.vcard === "string" && msg.vcard.trim()) {
+                entries.push({ vcard: msg.vcard });
+            } else if (typeof msg.vcard === "object" && msg.vcard.vcard) {
+                entries.push({ vcard: msg.vcard.vcard, displayName: msg.vcard.displayName });
+            }
+        }
+
+        // 3. GOWS / whatsmeow raw protobuf structure under `_data.Message`
+        if (entries.length === 0) {
+            const rawMessage = (msg._data as Record<string, unknown> | undefined)?.Message as Record<string, unknown> | undefined;
+            const contactMsg = rawMessage?.contactMessage as Record<string, unknown> | undefined;
+            if (contactMsg && typeof contactMsg.vcard === "string" && contactMsg.vcard.trim()) {
+                entries.push({
+                    vcard: contactMsg.vcard,
+                    displayName: typeof contactMsg.displayName === "string" ? contactMsg.displayName : undefined,
+                });
+            }
+
+            const arrayMsg = rawMessage?.contactsArrayMessage as Record<string, unknown> | undefined;
+            const rawContacts = arrayMsg?.contacts;
+            if (Array.isArray(rawContacts)) {
+                for (const c of rawContacts as Array<Record<string, unknown>>) {
+                    if (typeof c?.vcard === "string" && c.vcard.trim()) {
+                        entries.push({
+                            vcard: c.vcard,
+                            displayName: typeof c.displayName === "string" ? c.displayName : undefined,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 4. Raw vCard inside body (WEBJS/NOWEB single or multi_vcard)
+        if (
+            entries.length === 0 &&
+            msg.body &&
+            /BEGIN:VCARD/i.test(msg.body) &&
+            (msg.type === "vcard" || msg.type === "multi_vcard" || /END:VCARD/i.test(msg.body))
+        ) {
+            return parseVcards(msg.body);
+        }
+
+        if (entries.length === 0) return [];
+        return parseVcards(entries);
+    }
+
     setIncomingMediaHandler(
         handler: (base64: string, mimetype: string, sender: string, caption?: string, fileName?: string, durationSeconds?: number, isSticker?: boolean, replyContext?: ReplyContext, messageId?: string) => Promise<void>,
     ): void {
         this.incomingMediaHandler = handler;
     }
 
+    setIncomingLocationHandler(
+        handler: (location: WhatsAppLocationPayload, sender: string, replyContext?: ReplyContext, messageId?: string) => Promise<void>,
+    ): void {
+        this.incomingLocationHandler = handler;
+    }
+
+    setIncomingContactsHandler(
+        handler: (contacts: ParsedVcardContact[], sender: string, replyContext?: ReplyContext, messageId?: string) => Promise<void>,
+    ): void {
+        this.incomingContactsHandler = handler;
+    }
+
     setOnReactionCallback(callback: (messageId: string, emoji: string, sender: string) => void): void {
         this.onReactionCallback = callback;
+    }
+
+    setOnMessageEditedCallback(
+        callback: (messageId: string, newBody: string, sender: string) => void | Promise<void>,
+    ): void {
+        this.onMessageEditedCallback = callback;
+    }
+
+    setOnMessageRevokedCallback(
+        callback: (messageId: string, sender: string) => void | Promise<void>,
+    ): void {
+        this.onMessageRevokedCallback = callback;
+    }
+
+    private isGroupOrChannel(chatId?: string): boolean {
+        return Boolean(chatId && (chatId.includes("@g.us") || chatId.includes("@broadcast")));
+    }
+
+    private handleIncomingEdit(payload: WahaEditedMessagePayload): void {
+        if (!payload) return;
+        if (payload.fromMe) return;
+
+        const sender = payload.from || payload.chatId || "";
+        if (this.isGroupOrChannel(sender)) {
+            console.log(`[IGNORED] Edit en Grupo/Canal: ${sender}`);
+            return;
+        }
+
+        const dataMessage = (payload._data as Record<string, unknown> | undefined)?.Message as Record<string, unknown> | undefined;
+        const protocolMsg = dataMessage?.protocolMessage as Record<string, unknown> | undefined;
+        const protocolKey = protocolMsg?.key as Record<string, unknown> | undefined;
+        const protocolTargetId = typeof protocolKey?.ID === "string" ? protocolKey.ID : undefined;
+
+        const targetMsgId =
+            payload.editedMessageId ||
+            protocolTargetId ||
+            this.getIdString(payload.id);
+
+        if (!targetMsgId) {
+            console.warn("[WPP EDIT] Skipping edit event without target messageId");
+            return;
+        }
+
+        const newBody = (payload.body ?? payload.caption ?? "").trim();
+        if (!newBody) {
+            console.log(`[WPP EDIT] Skipping empty body edit for ${targetMsgId}`);
+            return;
+        }
+
+        const dedupKey = `${targetMsgId}::${newBody}`;
+        const lastSeen = this.recentEdits.get(dedupKey);
+        const now = Date.now();
+        if (lastSeen && now - lastSeen < this.DEDUP_WINDOW_MS) {
+            console.log(`[EDIT_DUP] Skip duplicate edit ${targetMsgId} (${now - lastSeen}ms ago)`);
+            return;
+        }
+        this.recentEdits.set(dedupKey, now);
+
+        console.log(`[WPP EDIT] sender=${sender} targetMsgId=${targetMsgId} newBody="${newBody.slice(0, 50)}"`);
+
+        if (this.onMessageEditedCallback) {
+            Promise.resolve(this.onMessageEditedCallback(targetMsgId, newBody, sender)).catch((err) => {
+                console.error("[WPP EDIT] Callback error:", err);
+            });
+        }
+    }
+
+    private handleIncomingRevoke(payload: WahaRevokedMessagePayload): void {
+        if (!payload) return;
+
+        const fromMe = payload.after?.fromMe ?? payload.before?.fromMe ?? payload.fromMe ?? false;
+        if (fromMe) return;
+
+        const sender =
+            payload.after?.from ||
+            payload.before?.from ||
+            payload.from ||
+            payload.chatId ||
+            payload.after?.chatId ||
+            payload.before?.chatId ||
+            "";
+        if (this.isGroupOrChannel(sender)) {
+            console.log(`[IGNORED] Revoke en Grupo/Canal: ${sender}`);
+            return;
+        }
+
+        const beforeData = (payload.before?._data ?? payload._data) as Record<string, unknown> | undefined;
+        const afterData = payload.after?._data as Record<string, unknown> | undefined;
+        const afterMessage = afterData?.Message as Record<string, unknown> | undefined;
+        const protocolMsg = afterMessage?.protocolMessage as Record<string, unknown> | undefined;
+        const protocolKey = protocolMsg?.key as Record<string, unknown> | undefined;
+        const protocolTargetId = typeof protocolKey?.ID === "string" ? protocolKey.ID : undefined;
+        const beforeInfoId = typeof (beforeData?.Info as Record<string, unknown> | undefined)?.ID === "string"
+            ? ((beforeData!.Info as Record<string, unknown>).ID as string)
+            : undefined;
+
+        const targetMsgId =
+            payload.revokedMessageId ||
+            this.getIdString(payload.before?.id) ||
+            protocolTargetId ||
+            beforeInfoId ||
+            this.getIdString(payload.after?.id) ||
+            this.getIdString(payload.id);
+
+        if (!targetMsgId) {
+            console.warn("[WPP REVOKE] Skipping revoke event without target messageId");
+            return;
+        }
+
+        if (this.processedRevokes.has(targetMsgId)) {
+            console.log(`[REVOKE_DUP] Skip duplicate revoke ${targetMsgId}`);
+            return;
+        }
+        this.processedRevokes.set(targetMsgId, true);
+
+        console.log(`[WPP REVOKE] sender=${sender} targetMsgId=${targetMsgId}`);
+
+        if (this.onMessageRevokedCallback) {
+            Promise.resolve(this.onMessageRevokedCallback(targetMsgId, sender)).catch((err) => {
+                console.error("[WPP REVOKE] Callback error:", err);
+            });
+        }
     }
 
     private handleIncomingReaction(payload: WahaReactionPayload): void {
@@ -576,8 +1037,8 @@ export class WahaClient {
 
     // ── REST API: Send Text ──────────────────────────────
 
-    async sendMessage(to: string, message: string): Promise<string | null> {
-        const sendKey = `${to}::${message}`;
+    async sendMessage(to: string, message: string, replyTo?: string): Promise<string | null> {
+        const sendKey = `${to}::${replyTo ?? ""}::${message}`;
         const lastSend = this.recentSends.get(sendKey);
         const now = Date.now();
         if (lastSend && now - lastSend < this.SEND_DEDUP_WINDOW_MS) {
@@ -588,14 +1049,17 @@ export class WahaClient {
         }
         this.recentSends.set(sendKey, now);
 
+        const payload: Record<string, unknown> = {
+            session: this.sessionName,
+            chatId: to,
+            text: message,
+            ...(replyTo ? { reply_to: replyTo } : {}),
+        };
+
         const res = await fetch(`${this.baseUrl}/api/sendText`, {
             method: "POST",
             headers: this.apiHeaders,
-            body: JSON.stringify({
-                session: this.sessionName,
-                chatId: to,
-                text: message,
-            }),
+            body: JSON.stringify(payload),
         });
 
         if (!res.ok) {
@@ -607,7 +1071,7 @@ export class WahaClient {
         const data = await res.json() as { key?: { id?: string }; id?: string | { _serialized?: string; id?: string } };
         const msgId = this.extractSentMessageId(to, data);
 
-        console.log(`[SEND] to=${to} id=${msgId} text="${message.slice(0, 50)}..."`);
+        console.log(`[SEND] to=${to} id=${msgId}${replyTo ? ` replyTo=${replyTo}` : ""} text="${message.slice(0, 50)}..."`);
 
         if (msgId) {
             this.sentMessages.set(msgId, msgId);
@@ -618,22 +1082,56 @@ export class WahaClient {
     // ── REST API: Edit Message ───────────────────────────
 
     async editMessage(to: string, messageId: string, content: string): Promise<boolean> {
-        console.log(`[EDIT] id=${messageId} newText="${content.slice(0, 50)}..."`);
+        console.log(`[EDIT] to=${to} id=${messageId} newText="${content.slice(0, 50)}..."`);
 
         try {
+            const encodedChatId = encodeURIComponent(to);
+            const encodedMsgId = encodeURIComponent(messageId);
             const res = await fetch(
-                `${this.baseUrl}/api/${this.sessionName}/chats/${to}/messages/${messageId}`,
+                `${this.baseUrl}/api/${encodeURIComponent(this.sessionName)}/chats/${encodedChatId}/messages/${encodedMsgId}`,
                 {
                     method: "PUT",
                     headers: this.apiHeaders,
                     body: JSON.stringify({ text: content }),
                 },
             );
-            const ok = res.ok;
-            console.log(`[EDIT] result=${ok ? "ok" : `error ${res.status}`}`);
-            return ok;
+            if (!res.ok) {
+                const errText = await res.text().catch(() => "");
+                console.error(`[EDIT] result=error ${res.status}: ${errText.slice(0, 200)}`);
+                return false;
+            }
+            console.log(`[EDIT] result=ok`);
+            return true;
         } catch (err) {
             console.error(`[EDIT] error:`, err);
+            return false;
+        }
+    }
+
+    // ── REST API: Delete Message ─────────────────────────
+
+    async deleteMessage(to: string, messageId: string): Promise<boolean> {
+        console.log(`[DELETE] to=${to} id=${messageId}`);
+
+        try {
+            const encodedChatId = encodeURIComponent(to);
+            const encodedMsgId = encodeURIComponent(messageId);
+            const res = await fetch(
+                `${this.baseUrl}/api/${encodeURIComponent(this.sessionName)}/chats/${encodedChatId}/messages/${encodedMsgId}`,
+                {
+                    method: "DELETE",
+                    headers: this.apiHeaders,
+                },
+            );
+            if (!res.ok) {
+                const errText = await res.text().catch(() => "");
+                console.error(`[DELETE] result=error ${res.status}: ${errText.slice(0, 200)}`);
+                return false;
+            }
+            console.log(`[DELETE] result=ok`);
+            return true;
+        } catch (err) {
+            console.error(`[DELETE] error:`, err);
             return false;
         }
     }
@@ -668,6 +1166,90 @@ export class WahaClient {
         }
     }
 
+    // ── REST API: Send Location ──────────────────────────
+
+    async sendLocation(
+        to: string,
+        location: WhatsAppLocationPayload,
+        replyTo?: string,
+    ): Promise<string | null> {
+        const title = location.title
+            ? (location.address ? `${location.title} — ${location.address}` : location.title)
+            : location.address;
+        const payload: Record<string, unknown> = {
+            session: this.sessionName,
+            chatId: to,
+            latitude: location.latitude,
+            longitude: location.longitude,
+            ...(title ? { title } : {}),
+            ...(replyTo ? { reply_to: replyTo } : {}),
+        };
+
+        const res = await fetch(`${this.baseUrl}/api/sendLocation`, {
+            method: "POST",
+            headers: this.apiHeaders,
+            body: JSON.stringify(payload),
+        });
+
+        if (!res.ok) {
+            const text = await res.text().catch(() => "");
+            console.error(`[SEND LOCATION] Error ${res.status}: ${text.slice(0, 300)}`);
+            return null;
+        }
+
+        const data = await res.json() as { key?: { id?: string }; id?: string | { _serialized?: string; id?: string } };
+        const msgId = this.extractSentMessageId(to, data);
+        console.log(`[SEND LOCATION] to=${to} id=${msgId} lat=${location.latitude} lng=${location.longitude}${replyTo ? ` replyTo=${replyTo}` : ""}`);
+        if (msgId) this.sentMessages.set(msgId, msgId);
+        return msgId;
+    }
+
+    // ── REST API: Send Contact vCard ─────────────────────
+
+    async sendContactVcard(
+        to: string,
+        contacts: WhatsAppContactPayload[],
+        replyTo?: string,
+    ): Promise<string | null> {
+        if (contacts.length === 0) return null;
+
+        const wahaContacts = contacts.map((c) => {
+            const digits = c.phoneNumber.replace(/[^\d]/g, "");
+            return {
+                fullName: c.fullName,
+                ...(c.organization ? { organization: c.organization } : {}),
+                phoneNumber: c.phoneNumber,
+                ...(digits ? { whatsappId: digits } : {}),
+                ...(c.vcard ? { vcard: c.vcard } : {}),
+            };
+        });
+
+        const payload: Record<string, unknown> = {
+            session: this.sessionName,
+            chatId: to,
+            contacts: wahaContacts,
+            ...(replyTo ? { reply_to: replyTo } : {}),
+        };
+
+        const res = await fetch(`${this.baseUrl}/api/sendContactVcard`, {
+            method: "POST",
+            headers: this.apiHeaders,
+            body: JSON.stringify(payload),
+        });
+
+        if (!res.ok) {
+            const text = await res.text().catch(() => "");
+            console.error(`[SEND VCARD] Error ${res.status}: ${text.slice(0, 300)}`);
+            return null;
+        }
+
+        const data = await res.json() as { key?: { id?: string }; id?: string | { _serialized?: string; id?: string } };
+        const msgId = this.extractSentMessageId(to, data);
+        console.log(`[SEND VCARD] to=${to} id=${msgId} count=${contacts.length}${replyTo ? ` replyTo=${replyTo}` : ""}`);
+        if (msgId) this.sentMessages.set(msgId, msgId);
+        return msgId;
+    }
+
     // ── REST API: Send Media ─────────────────────────────
 
     async sendMedia(
@@ -677,16 +1259,33 @@ export class WahaClient {
         caption?: string,
         fileName?: string,
         isSticker?: boolean,
+        replyTo?: string,
     ): Promise<string | null> {
-        // Only static WebP stickers go through /api/sendSticker. Telegram video
-        // stickers (webm) are sent as regular video.
-        const isWebpSticker = !!isSticker && mimetype === "image/webp";
-        const isAudio = !isWebpSticker && mimetype.startsWith("audio/");
-
-        // WhatsApp silently drops stickers whose WebP isn't 512x512-square,
-        // lossless and with an alpha channel; re-encode it to a conformant one.
+        // Static/animated WebP stickers go directly through /api/sendSticker.
+        // Telegram video stickers (video/webm) are transcoded via ffmpeg to animated
+        // 512x512 WebP with alpha transparency; if transcoding fails, fall back to video.
+        let effectiveMime = mimetype;
+        let effectiveFileName = fileName;
         let payloadBase64 = base64;
-        if (isWebpSticker) {
+        let convertedFromWebm = false;
+
+        if (isSticker && mimetype === "video/webm") {
+            try {
+                payloadBase64 = await convertWebmToAnimatedWebp(base64);
+                effectiveMime = "image/webp";
+                effectiveFileName = "sticker.webp";
+                convertedFromWebm = true;
+            } catch (err) {
+                console.error("[SEND MEDIA] WebM sticker conversion failed, falling back to video:", err);
+            }
+        }
+
+        const isWebpSticker = !!isSticker && effectiveMime === "image/webp";
+        const isAudio = !isWebpSticker && effectiveMime.startsWith("audio/");
+
+        // WhatsApp silently drops static stickers whose WebP isn't 512x512-square,
+        // lossless and with an alpha channel; normalize while preserving animation.
+        if (isWebpSticker && !convertedFromWebm) {
             try {
                 payloadBase64 = await normalizeStickerWebp(base64);
             } catch (err) {
@@ -695,21 +1294,22 @@ export class WahaClient {
         }
 
         const filePayload = {
-            mimetype: isWebpSticker ? "image/webp" : isAudio ? "audio/ogg; codecs=opus" : mimetype,
+            mimetype: isWebpSticker ? "image/webp" : isAudio ? "audio/ogg; codecs=opus" : effectiveMime,
             data: payloadBase64,
-            filename: fileName || this.guessFileName(isAudio ? "audio/ogg" : mimetype),
+            filename: effectiveFileName || this.guessFileName(isAudio ? "audio/ogg" : effectiveMime),
         };
 
         let endpoint = "/api/sendFile";
         if (isWebpSticker) endpoint = "/api/sendSticker";
-        else if (mimetype.startsWith("image/")) endpoint = "/api/sendImage";
-        else if (mimetype.startsWith("video/")) endpoint = "/api/sendVideo";
+        else if (effectiveMime.startsWith("image/")) endpoint = "/api/sendImage";
+        else if (effectiveMime.startsWith("video/")) endpoint = "/api/sendVideo";
         else if (isAudio) endpoint = "/api/sendVoice";
 
         const body: Record<string, unknown> = {
             session: this.sessionName,
             chatId: to,
             file: filePayload,
+            ...(replyTo ? { reply_to: replyTo } : {}),
         };
 
         if (isAudio) {
@@ -737,6 +1337,7 @@ export class WahaClient {
                     filename: fileName || this.guessFileName(mimetype),
                 },
                 ...(caption ? { caption } : {}),
+                ...(replyTo ? { reply_to: replyTo } : {}),
             };
             endpoint = "/api/sendFile";
             res = await fetch(`${this.baseUrl}${endpoint}`, {
@@ -974,11 +1575,77 @@ export class WahaClient {
     }
 }
 
+const MAX_ANIMATED_STICKER_BYTES = 500 * 1024; // WhatsApp soft/hard cap for animated stickers
+
+async function convertWebmToAnimatedWebp(base64: string): Promise<string> {
+    const tmpDir = path.join(os.tmpdir(), `waha-sticker-${crypto.randomBytes(6).toString("hex")}`);
+    await fs.mkdir(tmpDir, { recursive: true });
+    const inputPath = path.join(tmpDir, "in.webm");
+    const outputPath = path.join(tmpDir, "out.webp");
+
+    try {
+        await fs.writeFile(inputPath, Buffer.from(base64, "base64"));
+
+        const runEncode = async (fps: number, quality: number) => {
+            await execFileAsync(
+                "ffmpeg",
+                [
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel", "error",
+                    // Explicit libvpx-vp9 preserves the alpha channel of Telegram video stickers
+                    "-c:v", "libvpx-vp9",
+                    "-i", inputPath,
+                    "-vf", `scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps=${fps}`,
+                    "-c:v", "libwebp_anim",
+                    "-lossless", "0",
+                    "-q:v", String(quality),
+                    "-compression_level", "4",
+                    "-loop", "0",
+                    "-an",
+                    "-fps_mode", "passthrough",
+                    "-t", "3",
+                    outputPath,
+                ],
+                { timeout: 20_000, maxBuffer: 4 * 1024 * 1024 },
+            );
+            return await fs.readFile(outputPath);
+        };
+
+        let outBuf = await runEncode(15, 65);
+        if (outBuf.length > MAX_ANIMATED_STICKER_BYTES) {
+            outBuf = await runEncode(12, 40);
+        }
+        return outBuf.toString("base64");
+    } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+}
+
 async function normalizeStickerWebp(base64: string): Promise<string> {
     const input = Buffer.from(base64, "base64");
     // Lazy import: loads the native sharp binding only when a sticker needs to
     // be normalized, so a missing/broken install can't kill the whole process.
     const { default: sharp } = await import("sharp");
+    const meta = await sharp(input, { animated: true }).metadata();
+    const isAnimated = (meta.pages ?? 1) > 1;
+
+    if (isAnimated) {
+        const frameHeight = meta.pageHeight ?? meta.height;
+        if (meta.width === 512 && frameHeight === 512 && input.length <= MAX_ANIMATED_STICKER_BYTES) {
+            return base64;
+        }
+        const normalized = await sharp(input, { animated: true })
+            .ensureAlpha()
+            .resize(512, 512, {
+                fit: "contain",
+                background: { r: 0, g: 0, b: 0, alpha: 0 },
+            })
+            .webp({ loop: 0, quality: 75 })
+            .toBuffer();
+        return normalized.toString("base64");
+    }
+
     const normalized = await sharp(input)
         .ensureAlpha()
         .resize(512, 512, {

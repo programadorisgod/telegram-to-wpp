@@ -1,5 +1,33 @@
 import { TTLCache } from "../../infrastructure/utils/ttl-cache.js";
 
+export interface BridgeMediaAttachment {
+  base64: string;
+  mimetype: string;
+  fileName?: string;
+  isSticker?: boolean;
+  durationSeconds?: number;
+}
+
+export interface TrackedMessageMeta {
+  plainText?: string;
+  fromName?: string;
+  isFromBridgeBot?: boolean;
+  isMedia?: boolean;
+  isSticker?: boolean;
+  isVoice?: boolean;
+  isCommand?: boolean;
+  mimetype?: string;
+  tgReplyPrefix?: string;
+  wppReplyPrefix?: string;
+  /** Per-chatId text quote fallback used when native reply_to was unavailable */
+  wppFallbackPrefixes?: Record<string, string>;
+  revoked?: boolean;
+  media?: BridgeMediaAttachment;
+}
+
+const MAX_TRACKED_MEDIA_BASE64_LEN = 24_000_000; // ~18 MB binary
+const MAX_TRACKED_MEDIA_ITEMS = 25;
+
 /**
  * Tracks bidirectional correlation between Telegram message IDs and WhatsApp message IDs
  * so that reactions on either platform can be propagated to the other.
@@ -12,6 +40,8 @@ export class BridgeMessageTracker {
   // 7 days TTL (7 * 24 * 60 * 60 * 1000 ms), max 10,000 messages
   private tgToWpp: TTLCache<number, string[]>;
   private wppToTg: TTLCache<string, number>;
+  private messageMeta: TTLCache<number, TrackedMessageMeta>;
+  private mediaOrder: number[] = [];
 
   constructor(ttlMs: number = 7 * 24 * 60 * 60 * 1000, maxSize: number = 20000) {
     this.tgToWpp = new TTLCache<number, string[]>({
@@ -23,6 +53,11 @@ export class BridgeMessageTracker {
       ttlMs,
       maxSize: maxSize * 3, // allows storing exact, inverted, and stanza variants
       cleanupIntervalMs: 60 * 60 * 1000,
+    });
+    this.messageMeta = new TTLCache<number, TrackedMessageMeta>({
+      ttlMs: Math.min(ttlMs, 48 * 60 * 60 * 1000), // 48h metadata retention for replies, edits & revokes
+      maxSize: 5000,
+      cleanupIntervalMs: 15 * 60 * 1000,
     });
   }
 
@@ -97,5 +132,37 @@ export class BridgeMessageTracker {
     // 3. Check stanza ID match
     const stanzaId = this.extractStanzaId(wppMessageId) || wppMessageId;
     return this.wppToTg.get(stanzaId);
+  }
+
+  trackMeta(tgMessageId: number, meta: TrackedMessageMeta): void {
+    const existing = this.messageMeta.get(tgMessageId);
+    const media =
+      meta.media && meta.media.base64.length <= MAX_TRACKED_MEDIA_BASE64_LEN
+        ? meta.media
+        : existing?.media;
+
+    this.messageMeta.set(tgMessageId, {
+      ...existing,
+      ...meta,
+      ...(media ? { media } : {}),
+    });
+
+    if (meta.media && meta.media.base64.length <= MAX_TRACKED_MEDIA_BASE64_LEN) {
+      this.mediaOrder = this.mediaOrder.filter((id) => id !== tgMessageId);
+      this.mediaOrder.push(tgMessageId);
+      while (this.mediaOrder.length > MAX_TRACKED_MEDIA_ITEMS) {
+        const oldestId = this.mediaOrder.shift();
+        if (oldestId !== undefined) {
+          const oldMeta = this.messageMeta.get(oldestId);
+          if (oldMeta) {
+            delete oldMeta.media;
+          }
+        }
+      }
+    }
+  }
+
+  getMessageMeta(tgMessageId: number): TrackedMessageMeta | undefined {
+    return this.messageMeta.get(tgMessageId);
   }
 }

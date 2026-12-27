@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import dns from "node:dns";
 import https from "node:https";
 import { Telegraf } from "telegraf";
-import type { TelegramConfig, TelegramUserInfo } from "../types";
+import type { TelegramConfig, TelegramUserInfo, TelegramLocationInfo, TelegramContactInfo } from "../types";
 
 // ── Telegram Bot API Allowed Reaction Emojis ─────
 export const TG_ALLOWED_REACTION_EMOJIS = new Set([
@@ -48,7 +48,7 @@ const MIME_WEBP = "image/webp";
 const MIME_WEBM = "video/webm";
 const MIME_MP4 = "video/mp4";
 
-type ReplyInfo = { text: string; fromName: string; isFromBot?: boolean };
+type ReplyInfo = { messageId?: number; text: string; fromName: string; isFromBot?: boolean };
 
 type IncomingMediaHandler = (
   base64: string,
@@ -167,6 +167,8 @@ function getMediaFallbackText(msg: Record<string, unknown>): string | null {
   if ("sticker" in msg) return "🎨";
   if ("animation" in msg) return "🎬";
   if ("video_note" in msg) return "🎥";
+  if ("venue" in msg || "location" in msg) return "📍";
+  if ("contact" in msg) return "👤";
   return null;
 }
 
@@ -236,6 +238,24 @@ export class TelegramClient {
 
   setOnMessageCallback(callback: (text: string, fromName: string, replyTo?: ReplyInfo, messageId?: number) => void): void {
     this.config.onMessage = callback;
+  }
+
+  setOnEditedMessageCallback(
+    callback: (text: string, fromName: string, messageId: number, isMediaCaption: boolean) => void,
+  ): void {
+    this.config.onEditedMessage = callback;
+  }
+
+  setOnLocationCallback(
+    callback: (location: TelegramLocationInfo, fromName: string, replyTo?: ReplyInfo, messageId?: number) => void,
+  ): void {
+    this.config.onLocation = callback;
+  }
+
+  setOnContactCallback(
+    callback: (contact: TelegramContactInfo, fromName: string, replyTo?: ReplyInfo, messageId?: number) => void,
+  ): void {
+    this.config.onContact = callback;
   }
 
   setOnMediaCallback(callback: IncomingMediaHandler): void {
@@ -317,6 +337,7 @@ export class TelegramClient {
       const rawReply = (ctx.message as any).reply_to_message;
       if (rawReply) {
         const { text: replyText, entities: replyEntities } = messageTextAndEntities(rawReply);
+        const replyMessageId = typeof rawReply.message_id === "number" ? rawReply.message_id : undefined;
         const replyFromName = rawReply.from?.is_bot
           ? `🤖 ${rawReply.from?.first_name || rawReply.from?.username || "Bot"}`
           : (rawReply.from?.first_name || rawReply.from?.username || "Unknown");
@@ -325,6 +346,7 @@ export class TelegramClient {
 
         if (replyText) {
           replyTo = {
+            messageId: replyMessageId,
             text: entitiesToHtml(replyText, replyEntities),
             fromName: replyFromName,
             isFromBot,
@@ -334,7 +356,15 @@ export class TelegramClient {
           const mediaLabel = getMediaFallbackText(rawReply);
           if (mediaLabel) {
             replyTo = {
+              messageId: replyMessageId,
               text: mediaLabel,
+              fromName: replyFromName,
+              isFromBot,
+            };
+          } else if (replyMessageId !== undefined) {
+            replyTo = {
+              messageId: replyMessageId,
+              text: "📎",
               fromName: replyFromName,
               isFromBot,
             };
@@ -498,6 +528,63 @@ export class TelegramClient {
         return;
       }
 
+      // ── Venue detection (location with title/address) ──
+      if ("venue" in ctx.message && ctx.message.venue) {
+        const v = ctx.message.venue;
+        if (this.config.onLocation) {
+          this.config.onLocation(
+            {
+              latitude: v.location.latitude,
+              longitude: v.location.longitude,
+              title: v.title,
+              address: v.address,
+              isLive: false,
+            },
+            fromName,
+            replyTo,
+            messageId,
+          );
+        }
+        return;
+      }
+
+      // ── Location / live location detection ──
+      if ("location" in ctx.message && ctx.message.location) {
+        const loc = ctx.message.location;
+        if (this.config.onLocation) {
+          this.config.onLocation(
+            {
+              latitude: loc.latitude,
+              longitude: loc.longitude,
+              isLive: "live_period" in loc && Boolean(loc.live_period),
+            },
+            fromName,
+            replyTo,
+            messageId,
+          );
+        }
+        return;
+      }
+
+      // ── Contact detection ──
+      if ("contact" in ctx.message && ctx.message.contact) {
+        const c = ctx.message.contact;
+        if (this.config.onContact) {
+          this.config.onContact(
+            {
+              phoneNumber: c.phone_number,
+              firstName: c.first_name,
+              lastName: c.last_name,
+              vcard: c.vcard,
+            },
+            fromName,
+            replyTo,
+            messageId,
+          );
+        }
+        return;
+      }
+
       // ── Text only ───────────────────────────────────
       const text = "text" in ctx.message ? ctx.message.text ?? "" : "";
       if (!text) {
@@ -515,6 +602,60 @@ export class TelegramClient {
 
       if (this.config.onMessage) {
         this.config.onMessage(htmlText, fromName, replyTo, messageId);
+      }
+    });
+
+    this.bot.on("edited_message", async (ctx) => {
+      try {
+        const edited = ctx.editedMessage as unknown as Record<string, unknown> | undefined;
+        if (!edited || !ctx.from) return;
+        if (!ctx.chat || ctx.chat.id !== this.config.groupId) return;
+
+        // Ignore edits from the bot itself
+        if (ctx.botInfo && ctx.from.id === ctx.botInfo.id) return;
+
+        this.emitUserSeen(ctx.from);
+
+        const fromName = ctx.from.is_bot
+          ? `🤖 ${ctx.from.first_name || ctx.from.username || "Bot"}`
+          : (ctx.from.first_name || ctx.from.username || "Unknown");
+        const messageId = typeof edited.message_id === "number" ? edited.message_id : undefined;
+        if (!messageId) return;
+
+        const isMedia =
+          "photo" in edited ||
+          "video" in edited ||
+          "audio" in edited ||
+          "document" in edited ||
+          "animation" in edited;
+
+        let htmlText = "";
+        let isMediaCaption = false;
+
+        if ("text" in edited && typeof edited.text === "string") {
+          if (ctx.from.is_bot && /^(?:⏳|🤖\s*Pensando\b|⚙\s*Procesando\b)/i.test(edited.text.trim())) {
+            return;
+          }
+          htmlText = entitiesToHtml(edited.text, edited.entities as Entity[] | undefined);
+        } else if (isMedia) {
+          isMediaCaption = true;
+          if (typeof edited.caption === "string") {
+            if (ctx.from.is_bot && /^(?:⏳|🤖\s*Pensando\b|⚙\s*Procesando\b)/i.test(edited.caption.trim())) {
+              return;
+            }
+            htmlText = entitiesToHtml(edited.caption, edited.caption_entities as Entity[] | undefined);
+          }
+        } else {
+          return;
+        }
+
+        console.log(`[TG EDIT] msg=${messageId} from="${fromName}" isMediaCaption=${isMediaCaption}`);
+
+        if (this.config.onEditedMessage) {
+          this.config.onEditedMessage(htmlText, fromName, messageId, isMediaCaption);
+        }
+      } catch (err) {
+        console.error("[TG EDIT] Error processing update:", err);
       }
     });
 
@@ -643,15 +784,27 @@ export class TelegramClient {
     }
   }
 
-  async sendMessage(text: string, chatId?: number): Promise<number | null> {
+  private buildReplyParameters(replyToMessageId?: number): { message_id: number; allow_sending_without_reply: true } | undefined {
+    if (!replyToMessageId || replyToMessageId <= 0) return undefined;
+    return {
+      message_id: replyToMessageId,
+      allow_sending_without_reply: true,
+    };
+  }
+
+  async sendMessage(text: string, chatId?: number, replyToMessageId?: number): Promise<number | null> {
     const targetChat = chatId ?? this.config.groupId;
+    const replyParams = this.buildReplyParameters(replyToMessageId);
     try {
       const res = await this.bot.telegram.sendMessage(
         targetChat,
         text,
-        { parse_mode: "HTML" },
+        {
+          parse_mode: "HTML",
+          ...(replyParams ? { reply_parameters: replyParams } : {}),
+        },
       );
-      console.log(`[TG SEND] to=${targetChat} msgId=${res.message_id} text="${text.replace(/\n/g, ' ').slice(0, 50)}..."`);
+      console.log(`[TG SEND] to=${targetChat} msgId=${res.message_id}${replyParams ? ` replyTo=${replyParams.message_id}` : ""} text="${text.replace(/\n/g, ' ').slice(0, 50)}..."`);
       return res.message_id;
     } catch (err) {
       console.error(`[TG SEND] Error sending message to ${targetChat}:`, err);
@@ -769,13 +922,16 @@ export class TelegramClient {
     chatId: number,
     base64: string,
     caption?: string,
+    replyToMessageId?: number,
   ): Promise<number | null> {
+    const replyParams = this.buildReplyParameters(replyToMessageId);
     return this.sendMediaRequest(
       "sendPhoto",
       {
         chat_id: chatId,
         caption,
         parse_mode: caption ? "HTML" : undefined,
+        reply_parameters: replyParams ? JSON.stringify(replyParams) : undefined,
       },
       {
         field: "photo",
@@ -790,13 +946,16 @@ export class TelegramClient {
     chatId: number,
     base64: string,
     caption?: string,
+    replyToMessageId?: number,
   ): Promise<number | null> {
+    const replyParams = this.buildReplyParameters(replyToMessageId);
     return this.sendMediaRequest(
       "sendAudio",
       {
         chat_id: chatId,
         caption,
         parse_mode: caption ? "HTML" : undefined,
+        reply_parameters: replyParams ? JSON.stringify(replyParams) : undefined,
       },
       {
         field: "audio",
@@ -811,12 +970,15 @@ export class TelegramClient {
     chatId: number,
     base64: string,
     duration?: number,
+    replyToMessageId?: number,
   ): Promise<number | null> {
+    const replyParams = this.buildReplyParameters(replyToMessageId);
     return this.sendMediaRequest(
       "sendVoice",
       {
         chat_id: chatId,
         duration: duration && duration > 0 ? duration : undefined,
+        reply_parameters: replyParams ? JSON.stringify(replyParams) : undefined,
       },
       {
         field: "voice",
@@ -831,13 +993,16 @@ export class TelegramClient {
     chatId: number,
     base64: string,
     caption?: string,
+    replyToMessageId?: number,
   ): Promise<number | null> {
+    const replyParams = this.buildReplyParameters(replyToMessageId);
     return this.sendMediaRequest(
       "sendVideo",
       {
         chat_id: chatId,
         caption,
         parse_mode: caption ? "HTML" : undefined,
+        reply_parameters: replyParams ? JSON.stringify(replyParams) : undefined,
       },
       {
         field: "video",
@@ -848,10 +1013,14 @@ export class TelegramClient {
     );
   }
 
-  async sendSticker(chatId: number, base64: string): Promise<number | null> {
+  async sendSticker(chatId: number, base64: string, replyToMessageId?: number): Promise<number | null> {
+    const replyParams = this.buildReplyParameters(replyToMessageId);
     return this.sendMediaRequest(
       "sendSticker",
-      { chat_id: chatId },
+      {
+        chat_id: chatId,
+        reply_parameters: replyParams ? JSON.stringify(replyParams) : undefined,
+      },
       {
         field: "sticker",
         buffer: Buffer.from(base64, "base64"),
@@ -866,13 +1035,16 @@ export class TelegramClient {
     base64: string,
     caption?: string,
     fileName?: string,
+    replyToMessageId?: number,
   ): Promise<number | null> {
+    const replyParams = this.buildReplyParameters(replyToMessageId);
     return this.sendMediaRequest(
       "sendDocument",
       {
         chat_id: chatId,
         caption,
         parse_mode: caption ? "HTML" : undefined,
+        reply_parameters: replyParams ? JSON.stringify(replyParams) : undefined,
       },
       {
         field: "document",
@@ -881,6 +1053,85 @@ export class TelegramClient {
         contentType: "application/octet-stream",
       },
     );
+  }
+
+  async sendLocation(
+    chatId: number,
+    latitude: number,
+    longitude: number,
+    replyToMessageId?: number,
+  ): Promise<number | null> {
+    const replyParams = this.buildReplyParameters(replyToMessageId);
+    try {
+      const res = await this.bot.telegram.sendLocation(
+        chatId,
+        latitude,
+        longitude,
+        replyParams ? { reply_parameters: replyParams } : undefined,
+      );
+      console.log(`[TG LOCATION] to=${chatId} msgId=${res.message_id} lat=${latitude} lng=${longitude}`);
+      return res.message_id;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`[TG LOCATION] Error sending location to ${chatId}: ${sanitizeToken(msg, this.config.botToken)}`);
+      return null;
+    }
+  }
+
+  async sendVenue(
+    chatId: number,
+    latitude: number,
+    longitude: number,
+    title: string,
+    address: string,
+    replyToMessageId?: number,
+  ): Promise<number | null> {
+    const replyParams = this.buildReplyParameters(replyToMessageId);
+    try {
+      const res = await this.bot.telegram.sendVenue(
+        chatId,
+        latitude,
+        longitude,
+        title,
+        address,
+        replyParams ? { reply_parameters: replyParams } : undefined,
+      );
+      console.log(`[TG VENUE] to=${chatId} msgId=${res.message_id} lat=${latitude} lng=${longitude} title="${title.slice(0, 40)}"`);
+      return res.message_id;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`[TG VENUE] Error sending venue to ${chatId}: ${sanitizeToken(msg, this.config.botToken)}`);
+      return null;
+    }
+  }
+
+  async sendContact(
+    chatId: number,
+    phoneNumber: string,
+    firstName: string,
+    lastName?: string,
+    vcard?: string,
+    replyToMessageId?: number,
+  ): Promise<number | null> {
+    const replyParams = this.buildReplyParameters(replyToMessageId);
+    try {
+      const res = await this.bot.telegram.sendContact(
+        chatId,
+        phoneNumber,
+        firstName,
+        {
+          ...(lastName ? { last_name: lastName } : {}),
+          ...(vcard ? { vcard } : {}),
+          ...(replyParams ? { reply_parameters: replyParams } : {}),
+        },
+      );
+      console.log(`[TG CONTACT] to=${chatId} msgId=${res.message_id} name="${firstName}" phone="${phoneNumber}"`);
+      return res.message_id;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`[TG CONTACT] Error sending contact to ${chatId}: ${sanitizeToken(msg, this.config.botToken)}`);
+      return null;
+    }
   }
 
   async setMessageReaction(
@@ -903,6 +1154,71 @@ export class TelegramClient {
       return true;
     } catch (err) {
       console.error(`[TG REACTION] Error setting reaction "${emoji}" on msg ${messageId}:`, err);
+      return false;
+    }
+  }
+
+  async editMessageText(
+    chatId: number,
+    messageId: number,
+    text: string,
+  ): Promise<boolean> {
+    try {
+      await this.bot.telegram.editMessageText(
+        chatId,
+        messageId,
+        undefined,
+        text,
+        { parse_mode: "HTML" },
+      );
+      console.log(`[TG EDIT] to=${chatId} msgId=${messageId} type=text`);
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/message is not modified/i.test(msg)) {
+        return true;
+      }
+      console.error(`[TG EDIT] Error editing text msg ${messageId} in ${chatId}: ${sanitizeToken(msg, this.config.botToken)}`);
+      return false;
+    }
+  }
+
+  async editMessageCaption(
+    chatId: number,
+    messageId: number,
+    caption: string,
+  ): Promise<boolean> {
+    try {
+      await this.bot.telegram.editMessageCaption(
+        chatId,
+        messageId,
+        undefined,
+        caption,
+        { parse_mode: "HTML" },
+      );
+      console.log(`[TG EDIT] to=${chatId} msgId=${messageId} type=caption`);
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/message is not modified/i.test(msg)) {
+        return true;
+      }
+      console.error(`[TG EDIT] Error editing caption msg ${messageId} in ${chatId}: ${sanitizeToken(msg, this.config.botToken)}`);
+      return false;
+    }
+  }
+
+  async deleteMessage(
+    chatId: number,
+    messageId: number,
+  ): Promise<boolean> {
+    try {
+      await this.bot.telegram.deleteMessage(chatId, messageId);
+      console.log(`[TG DELETE] to=${chatId} msgId=${messageId}`);
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`[TG DELETE] Error deleting msg ${messageId} in ${chatId}: ${sanitizeToken(msg, this.config.botToken)}`);
       return false;
     }
   }
