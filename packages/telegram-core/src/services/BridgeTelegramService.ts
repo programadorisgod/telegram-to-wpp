@@ -48,6 +48,15 @@ export class BridgeTelegramService implements ITelegramService {
     return await this.client.sendSticker(chatId, base64, replyToMessageId);
   }
 
+  async sendAnimation(
+    chatId: number,
+    base64: string,
+    caption?: string,
+    replyToMessageId?: number,
+  ): Promise<number | null> {
+    return await this.client.sendAnimation(chatId, base64, caption, replyToMessageId);
+  }
+
   async sendDocument(
     chatId: number,
     base64: string,

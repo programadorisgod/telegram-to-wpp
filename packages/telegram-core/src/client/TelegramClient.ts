@@ -3,6 +3,11 @@ import dns from "node:dns";
 import https from "node:https";
 import { Telegraf } from "telegraf";
 import type { TelegramConfig, TelegramUserInfo, TelegramLocationInfo, TelegramContactInfo } from "../types";
+import {
+  convertAnimatedWebpToMp4,
+  convertAnimatedWebpToWebm,
+  isAnimatedWebp,
+} from "../utils/animatedSticker";
 
 // ── Telegram Bot API Allowed Reaction Emojis ─────
 export const TG_ALLOWED_REACTION_EMOJIS = new Set([
@@ -1013,8 +1018,75 @@ export class TelegramClient {
     );
   }
 
+  async sendAnimation(
+    chatId: number,
+    base64: string,
+    caption?: string,
+    replyToMessageId?: number,
+  ): Promise<number | null> {
+    const replyParams = this.buildReplyParameters(replyToMessageId);
+    return this.sendMediaRequest(
+      "sendAnimation",
+      {
+        chat_id: chatId,
+        caption,
+        parse_mode: caption ? "HTML" : undefined,
+        reply_parameters: replyParams ? JSON.stringify(replyParams) : undefined,
+      },
+      {
+        field: "animation",
+        buffer: Buffer.from(base64, "base64"),
+        filename: "animation.mp4",
+        contentType: MIME_MP4,
+      },
+    );
+  }
+
   async sendSticker(chatId: number, base64: string, replyToMessageId?: number): Promise<number | null> {
     const replyParams = this.buildReplyParameters(replyToMessageId);
+    const inputBuffer = Buffer.from(base64, "base64");
+
+    if (isAnimatedWebp(inputBuffer)) {
+      try {
+        const webmBuffer = await convertAnimatedWebpToWebm(inputBuffer);
+        return await this.sendMediaRequest(
+          "sendSticker",
+          {
+            chat_id: chatId,
+            reply_parameters: replyParams ? JSON.stringify(replyParams) : undefined,
+          },
+          {
+            field: "sticker",
+            buffer: webmBuffer,
+            filename: "sticker.webm",
+            contentType: MIME_WEBM,
+          },
+        );
+      } catch (webmErr) {
+        const msg = webmErr instanceof Error ? webmErr.message : String(webmErr);
+        console.warn(`[TG STICKER] Animated WebP -> WebM sticker failed, falling back to GIF: ${msg}`);
+        try {
+          const mp4Buffer = await convertAnimatedWebpToMp4(inputBuffer);
+          return await this.sendMediaRequest(
+            "sendAnimation",
+            {
+              chat_id: chatId,
+              reply_parameters: replyParams ? JSON.stringify(replyParams) : undefined,
+            },
+            {
+              field: "animation",
+              buffer: mp4Buffer,
+              filename: "sticker.mp4",
+              contentType: MIME_MP4,
+            },
+          );
+        } catch (mp4Err) {
+          const mp4Msg = mp4Err instanceof Error ? mp4Err.message : String(mp4Err);
+          console.warn(`[TG STICKER] Animated WebP -> MP4 fallback failed, sending static WebP: ${mp4Msg}`);
+        }
+      }
+    }
+
     return this.sendMediaRequest(
       "sendSticker",
       {
@@ -1023,9 +1095,9 @@ export class TelegramClient {
       },
       {
         field: "sticker",
-        buffer: Buffer.from(base64, "base64"),
+        buffer: inputBuffer,
         filename: "sticker.webp",
-        contentType: "image/webp",
+        contentType: MIME_WEBP,
       },
     );
   }

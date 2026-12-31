@@ -33,8 +33,16 @@ export interface ITelegramService {
     replyToMessageId?: number,
   ): Promise<number | null>;
 
-  /** Send a sticker (WebP) to the Telegram group */
+  /** Send a sticker (WebP or animated WebM) to the Telegram group */
   sendSticker(chatId: number, base64: string, replyToMessageId?: number): Promise<number | null>;
+
+  /** Send an animation/GIF (MP4) to the Telegram group */
+  sendAnimation(
+    chatId: number,
+    base64: string,
+    caption?: string,
+    replyToMessageId?: number,
+  ): Promise<number | null>;
 
   /** Send a document/file to the Telegram group (zip, pdf, doc, etc.) */
   sendDocument(
